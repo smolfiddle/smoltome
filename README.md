@@ -68,6 +68,7 @@ No external dependencies. Requires Python 3.7+.
 - **Zen mode** (auto-hiding chrome).
 - **Mobile swipe gestures** (chapter navigation + pull-down settings).
 - **Sidebar** with chapter list, read-state indicators, and bookmark list. Opens via hamburger button in the topbar; closes on click outside or Esc.
+- **Drag-and-drop import**: drop `.epub` files anywhere on the page (or press `+` in the topbar) to add books — works even with an empty library. Running `python3 smoltome.py` with no arguments converts EPUBs in the folder and starts reading.
 
 ---
 
@@ -93,13 +94,15 @@ No external dependencies. Requires Python 3.7+.
 curl -O https://raw.githubusercontent.com/smolfiddle/smoltome/main/smoltome.py
 chmod +x smoltome.py
 
-# 2. Convert all EPUBs in the current directory
-python3 smoltome.py convert --vault library.vault --epub-dir .
+# 2. Put EPUB files in this folder (or none at all) and run
+python3 smoltome.py
 
-# 3. Start the reader
-python3 smoltome.py read --vault library.vault --port 8080
-
-# 4. Open http://localhost:8080
+# 3. Done — your browser opens the reader.
+#    - EPUBs here were converted into library.vault automatically.
+#    - No EPUBs yet? Drop .epub files onto the reader page anytime
+#      (or press the + button) and smoltome builds the library for you.
+#
+# Advanced: `convert`, `read` and `index` subcommands still work (see Usage).
 ```
 
 ---
@@ -165,6 +168,7 @@ A `Makefile` is provided for directory-local workflows:
 | -------------- | ----------------------------------------------------------------------- |
 | `make convert` | Finds `*.epub` in cwd and packs them into `library.vault`               |
 | `make serve`   | Finds the first `*.vault` in cwd and launches the reader on port `8080` |
+| `make run`     | Smart launch: convert `.epub` files in cwd if needed, then read        |
 | `make clean`   | Removes `__pycache__`, `.mypy_cache`, and `*.pyc` files                 |
 
 ---
@@ -263,7 +267,8 @@ Typography controls include font family (system / serif / mono), font size (12�
 | `1` – `8`                 | Instant theme switch           |
 | `,`                       | Open settings                  |
 | `?`                       | Show shortcut overlay          |
-| `Esc`                     | Close panels / toggle zen mode |
+| `Esc`                     | Close panels                   |
+| `z`                       | Toggle zen mode                |
 
 **Mobile:**
 
@@ -298,6 +303,7 @@ Password-protected vaults require `Authorization: Basic` with any username and t
 
 - **Password hashing**: PBKDF2-HMAC-SHA256, 100,000 iterations, 16-byte random salt.
 - **Auth**: HTTP Basic Auth over the local reader connection. The password is checked against the vault hash; no username is required.
+- **Import**: `POST /api/import` accepts raw EPUB uploads (max 512 MB) for drag-and-drop adding. Password-protected vaults require the same Basic auth for imports as for reading.
 - **Integrity**: chunk content is BLAKE2b-verified on read. The vault password gates HTTP access only — it does **not** encrypt vault content; anyone with the `.vault` file can read it.
 
 ---

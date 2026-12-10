@@ -231,5 +231,41 @@ class ConvertTests(unittest.TestCase):
         self.assertIn("betaunique", hits[0]["snippet"])
 
 
+class UploadIdentityTests(unittest.TestCase):
+    """Browser uploads arrive under temp paths; identity must follow the
+    real filename, not the temp path (re-import replaces, never duplicates)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mgr = smoltome.VaultManager(os.path.join(self.tmp.name, "lib.vault"))
+
+    def tearDown(self):
+        try:
+            self.mgr.close()
+        finally:
+            self.tmp.cleanup()
+
+    def _upload(self, display_name, text, tag):
+        path = os.path.join(self.tmp.name, f"tmp-{tag}.epub")
+        make_epub(path, text)
+        return smoltome.process_epub(path, self.mgr, display_name=display_name)
+
+    def test_reimport_same_name_replaces_same_book(self):
+        e1 = self._upload("My Book!.epub", "alphaunique text", "a")
+        e2 = self._upload("My Book!.epub", "betaunique text", "b")
+        self.assertEqual(e1["book_id"], e2["book_id"])
+        catalog = smoltome.load_book_catalog(self.mgr, e1["book_id"])
+        raw = smoltome.read_asset_bytes(
+            self.mgr, smoltome.book_chapter_path(e1["book_id"], catalog["chapters"][0]["file"]))
+        self.assertIn("betaunique", raw.decode("utf-8"))
+        self.assertNotIn("alphaunique", raw.decode("utf-8"))
+
+    def test_colliding_display_names_get_distinct_books(self):
+        e1 = self._upload("My Book!.epub", "alphaunique text", "a")
+        e2 = self._upload("my--book.epub", "gammaunique text", "b")
+        self.assertNotEqual(e1["book_id"], e2["book_id"])
+        self.assertTrue(e2["book_id"].startswith("my_book"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2074,8 +2074,9 @@ def _write_merged_global_catalog(mgr: VaultManager, new_entries: List[Dict[str, 
             GLOBAL_CATALOG, len(merged), added, updated, backfilled,
             len(merged) - added - updated - backfilled,
         )
-    else:
-        log.warning("Failed to write merged global catalog.")
+        return True
+    log.warning("Failed to write merged global catalog.")
+    return False
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -2085,16 +2086,44 @@ def _write_merged_global_catalog(mgr: VaultManager, new_entries: List[Dict[str, 
 _HEADING_RE = re.compile(r"^#+\s+(.*)$")
 
 
-def process_epub(epub_path: str, mgr: VaultManager) -> Optional[Dict[str, object]]:
-    """Convert *epub_path* into vault assets.  Return the book entry, or None on failure."""
-    book_id = sanitise_book_id(epub_path)
-    log.info("Processing '%s' (book_id=%s)", os.path.basename(epub_path), book_id)
+def process_epub(epub_path: str, mgr: VaultManager,
+                 display_name: Optional[str] = None) -> Optional[Dict[str, object]]:
+    """Convert *epub_path* into vault assets.  Return the book entry, or None on failure.
 
-    # Distinct files can sanitise to the same book_id; never merge two books.
+    *display_name* overrides the on-disk basename (browser uploads arrive
+    under a temp path but must keep their real filename identity).
+    """
+    src_name = display_name or os.path.basename(epub_path)
+    book_id = sanitise_book_id(src_name)
+    # Stable identity = real filename + content hash. The on-disk path must
+    # not be part of identity: uploads use random temp paths, and the same
+    # file moved between folders must still map to the same book.
+    file_hash = ""
+    try:
+        hasher = hashlib.blake2b(digest_size=8)
+        with open(epub_path, "rb") as fh:
+            for block in iter(lambda: fh.read(1024 * 1024), b""):
+                hasher.update(block)
+        file_hash = hasher.hexdigest()
+    except OSError:
+        pass
+    source_id = f"{src_name}:{file_hash}"
+    log.info("Processing '%s' (book_id=%s)", src_name, book_id)
+
+    # Distinct filenames can sanitise to the same book_id; never merge two
+    # books. The same filename re-converted (corrected EPUB) keeps its
+    # book_id and force-replaces its assets below.
     existing_cat = load_book_catalog(mgr, book_id)
-    if existing_cat and existing_cat.get("original_epub") != os.path.abspath(epub_path):
+    existing_name = ""
+    if existing_cat:
+        sid = existing_cat.get("source_id") or ""
+        existing_name = (sid.rsplit(":", 1)[0] if ":" in sid
+                         else os.path.basename(existing_cat.get("original_epub") or ""))
+    # Suffix derives from the filename only: a corrected re-import of a
+    # colliding filename must keep the same suffixed book_id, not fork.
+    if existing_cat and existing_name.casefold() != src_name.casefold():
         suffix = hashlib.blake2b(
-            os.path.abspath(epub_path).encode("utf-8"), digest_size=4
+            src_name.casefold().encode("utf-8"), digest_size=4
         ).hexdigest()
         book_id = f"{book_id}_{suffix}"
         log.info("  book_id collision avoided -> %s", book_id)
@@ -2110,7 +2139,7 @@ def process_epub(epub_path: str, mgr: VaultManager) -> Optional[Dict[str, object
         chapters = _extract_chapters(mgr, zf, base_dir, book_id, opf)
         images, cover = _extract_images(mgr, zf, base_dir, book_id, opf, opf_path)
 
-    title    = opf.metadata["title"]    or os.path.splitext(os.path.basename(epub_path))[0]
+    title    = opf.metadata["title"]    or os.path.splitext(src_name)[0]
     author   = opf.metadata["author"]   or "Unknown"
     language = opf.metadata["language"] or "en"
 
@@ -2124,7 +2153,8 @@ def process_epub(epub_path: str, mgr: VaultManager) -> Optional[Dict[str, object
         "chapters":      chapters,
         "images":        images,
         "cover":         cover,
-        "original_epub": os.path.abspath(epub_path),
+        "original_epub": display_name or os.path.abspath(epub_path),
+        "source_id":     source_id,
         "total_words":   max(1, sum(c["size"] for c in chapters) // 5),
     }
     write_asset_bytes(
@@ -2388,6 +2418,9 @@ def book_image_path(book_id: str, image_file: str) -> str:
 
 AUTH_REALM     = "smoltome"
 SERVER_NAME    = "smoltome/1.0"
+MAX_IMPORT_BYTES = 512 * 1024 * 1024
+_IMPORT_LOCK   = threading.Lock()
+_SERVER_ROOT   = os.getcwd()
 DEFAULT_IMAGE_MIME = "application/octet-stream"
 
 TEXT_MIME = {
@@ -2415,6 +2448,7 @@ ROUTES: List[Tuple[Pattern[str], str]] = [
 
 class ReaderHandler(BaseHTTPRequestHandler):
     server_version = SERVER_NAME
+    timeout = 120  # seconds; bounds slow-drip clients holding a thread
 
     def log_message(self, fmt, *args) -> None:
         log.debug("%s - %s", self.address_string(), fmt % args)
@@ -2482,6 +2516,11 @@ class ReaderHandler(BaseHTTPRequestHandler):
                 self._send_error(405, "Method not allowed"); return
             self._send_json([{"name": n, "path": p} for n, p, _ in REGISTRY.all()])
             return
+
+        if path == "/api/import":
+            if method != "POST":
+                self._send_error(405, "Method not allowed"); return
+            self._route_import(); return
 
         for pattern, name in ROUTES:
             m = pattern.match(path)
@@ -2655,6 +2694,87 @@ class ReaderHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ #
     # Route: /settings (GET, PUT)
     # ------------------------------------------------------------------ #
+
+    def _route_import(self) -> None:
+        """POST /api/import — raw EPUB body, X-Filename + optional X-Vault.
+
+        Creates the `library` vault on first use so a fresh server can be
+        seeded entirely from the browser (drag-and-drop / file picker).
+        Imports are serialized: conversion is heavy and vault creation
+        must not race.
+        """
+        if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
+            self._send_error(411, "Chunked uploads not supported; send Content-Length"); return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_error(400, "Invalid Content-Length"); return
+        if length <= 0:
+            self._send_error(400, "Empty upload"); return
+        if length > MAX_IMPORT_BYTES:
+            self._send_error(413, "Upload too large"); return
+        filename = os.path.basename(
+            urllib.parse.unquote(self.headers.get("X-Filename") or "book.epub")
+        ) or "book.epub"
+        if not filename.lower().endswith(EPUB_EXT):
+            self._send_error(400, "Only .epub files are supported"); return
+
+        vault_name = self.headers.get("X-Vault") or ""
+        tmp_path = None
+        # Resolve + authorize BEFORE spooling any body bytes, and hold the
+        # lock across spool+convert so imports (and first-vault creation)
+        # are fully serialized — one slow upload at a time.
+        with _IMPORT_LOCK:
+            mgr = REGISTRY.get(vault_name) if vault_name else None
+            label = vault_name or None
+            if vault_name and mgr is None:
+                self._send_error(404, f"Unknown vault: {vault_name}"); return
+            if mgr is None:
+                allv = REGISTRY.all()
+                if len(allv) > 1:
+                    names = ", ".join(n for n, _, _ in allv)
+                    self._send_error(400, f"Specify X-Vault (vaults: {names})"); return
+                if allv:
+                    label = allv[0][0]
+                    mgr = REGISTRY.get(label)
+            if mgr is None:
+                vault_path = os.path.join(_SERVER_ROOT, "library.vault")
+                mgr = VaultManager(vault_path)
+                REGISTRY.add("library", mgr)
+                label = "library"
+                log.info("Created library vault at %s", vault_path)
+            if not self._auth_vault(mgr):
+                return
+
+            fd, tmp_path = tempfile.mkstemp(prefix="smoltome-import-", suffix=".epub")
+            try:
+                remaining = length
+                with os.fdopen(fd, "wb") as fh:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        remaining -= len(chunk)
+                if remaining:
+                    self._send_error(400, "Truncated upload"); return
+                try:
+                    entry = process_epub(tmp_path, mgr, display_name=filename)
+                except Exception as exc:
+                    log.warning("EPUB import failed for %s: %s", filename, exc)
+                    self._send_error(400, "Invalid EPUB"); return
+                if entry is None:
+                    self._send_error(400, "Could not parse EPUB"); return
+                if not _write_merged_global_catalog(mgr, [entry]):
+                    self._send_error(500, "Imported book but catalog update failed; retry"); return
+                log.info("Imported '%s' into %s", filename, mgr.db_path)
+                self._send_json({**entry, "vault": label})
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
     def _route_settings(self, method: str, name: str, query: str) -> None:
         sc = self._sidecar(name)
@@ -3025,14 +3145,17 @@ INDEX_HTML = r"""<!doctype html>
 </head>
 <body class="theme-default-dark no-book">
 <noscript><p style="padding:2rem;text-align:center;">smoltome requires JavaScript.</p></noscript>
-<div id="read-progress" class="progress-bar" style="width:0%"></div>
+<div id="read-progress" class="progress-bar" style="width:0%" role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+<button id="zen-exit" class="zen-exit" aria-label="Exit zen mode" title="Exit zen (Esc)">&times;</button>
 <header class="topbar">
   <button id="sidebar-toggle" class="icon-btn" aria-label="Toggle sidebar">&#9776;</button>
   <h1 id="app-title">smoltome</h1>
   <input id="search" type="search" placeholder="Search books & chapter text…" autocomplete="off" spellcheck="false">
+  <button id="add-book" class="icon-btn" aria-label="Add book" title="Add EPUB book(s)">+</button>
   <button id="open-settings" class="icon-btn" aria-label="Settings" title="Settings">&#9881;</button>
 </header>
 <main id="app"></main>
+<input id="file-input" type="file" accept=".epub,application/epub+zip" multiple hidden>
 <script src="/script.js"></script>
 </body>
 </html>
@@ -3042,50 +3165,42 @@ INDEX_CSS = r"""/* ─── 8 built-in themes ───────────
 .theme-default-light {
   --bg:#f7f7f8; --bg-rgb:247,247,248; --card:#ffffff; --text:#1a1a1a; --muted:#6b6b6b; --border:#e3e3e6;
   --primary:#2a6df4; --primary-dim:#6a9cf8; --sidebar-bg:#f0f0f3; --sidebar-bg-rgb:240,240,243; --sidebar-active:#d8e4ff;
-  --hl-yellow:rgba(255,235,59,0.55); --hl-green:rgba(76,175,80,0.40);
-  --hl-blue:rgba(33,150,243,0.40);    --hl-pink:rgba(233,30,99,0.40);
+  --on-primary:#ffffff;
 }
 .theme-default-dark {
   --bg:#181818; --bg-rgb:24,24,24; --card:#242426; --text:#ececec; --muted:#9a9a9a; --border:#34343a;
   --primary:#6ea2ff; --primary-dim:#4a7fdd; --sidebar-bg:#1f1f22; --sidebar-bg-rgb:31,31,34; --sidebar-active:#2a3a55;
-  --hl-yellow:rgba(255,235,59,0.45); --hl-green:rgba(76,175,80,0.40);
-  --hl-blue:rgba(33,150,243,0.40);    --hl-pink:rgba(233,30,99,0.40);
+  --on-primary:#000000;
 }
 .theme-sepia {
-  --bg:#f4ecd8; --bg-rgb:244,236,216; --card:#ebe1c4; --text:#5b4636; --muted:#8a715a; --border:#d6c7a3;
+  --bg:#f4ecd8; --bg-rgb:244,236,216; --card:#ebe1c4; --text:#5b4636; --muted:#6f563d; --border:#d6c7a3;
   --primary:#8b5e34; --primary-dim:#6b4528; --sidebar-bg:#ebe1c4; --sidebar-bg-rgb:235,225,196; --sidebar-active:#d6c7a3;
-  --hl-yellow:rgba(255,193,7,0.45);  --hl-green:rgba(110,140,80,0.40);
-  --hl-blue:rgba(70,110,150,0.40);   --hl-pink:rgba(180,80,110,0.40);
+  --on-primary:#ffffff;
 }
 .theme-paper {
-  --bg:#fafaf7; --bg-rgb:250,250,247; --card:#ffffff; --text:#2a2a2a; --muted:#888; --border:#e8e6df;
+  --bg:#fafaf7; --bg-rgb:250,250,247; --card:#ffffff; --text:#2a2a2a; --muted:#636363; --border:#e8e6df;
   --primary:#3a6b4a; --primary-dim:#5c8c6b; --sidebar-bg:#f0eee5; --sidebar-bg-rgb:240,238,229; --sidebar-active:#dde6dc;
-  --hl-yellow:rgba(255,213,79,0.45); --hl-green:rgba(120,180,120,0.40);
-  --hl-blue:rgba(80,140,200,0.35);   --hl-pink:rgba(220,120,160,0.35);
+  --on-primary:#ffffff;
 }
 .theme-solarised-light {
-  --bg:#fdf6e3; --bg-rgb:253,246,227; --card:#eee8d5; --text:#586e75; --muted:#93a1a1; --border:#d8d2bd;
+  --bg:#fdf6e3; --bg-rgb:253,246,227; --card:#eee8d5; --text:#4a5f66; --muted:#556b6b; --border:#d8d2bd;
   --primary:#268bd2; --primary-dim:#1e70b5; --sidebar-bg:#eee8d5; --sidebar-bg-rgb:238,232,213; --sidebar-active:#d8d2bd;
-  --hl-yellow:rgba(181,137,0,0.30);  --hl-green:rgba(133,153,0,0.30);
-  --hl-blue:rgba(38,139,210,0.30);   --hl-pink:rgba(211,54,130,0.30);
+  --on-primary:#000000;
 }
 .theme-solarised-dark {
-  --bg:#002b36; --bg-rgb:0,43,54; --card:#073642; --text:#93a1a1; --muted:#586e75; --border:#0a4858;
+  --bg:#002b36; --bg-rgb:0,43,54; --card:#073642; --text:#93a1a1; --muted:#9db8b8; --border:#0a4858;
   --primary:#268bd2; --primary-dim:#1e70b5; --sidebar-bg:#073642; --sidebar-bg-rgb:7,54,66; --sidebar-active:#0a4858;
-  --hl-yellow:rgba(181,137,0,0.45);  --hl-green:rgba(133,153,0,0.40);
-  --hl-blue:rgba(38,139,210,0.40);   --hl-pink:rgba(211,54,130,0.40);
+  --on-primary:#000000;
 }
 .theme-oled-black {
-  --bg:#000000; --bg-rgb:0,0,0; --card:#0a0a0a; --text:#e0e0e0; --muted:#777; --border:#1a1a1a;
+  --bg:#000000; --bg-rgb:0,0,0; --card:#0a0a0a; --text:#e0e0e0; --muted:#8a8a8a; --border:#1a1a1a;
   --primary:#4a8cff; --primary-dim:#3670dd; --sidebar-bg:#050505; --sidebar-bg-rgb:5,5,5; --sidebar-active:#152238;
-  --hl-yellow:rgba(255,235,59,0.40); --hl-green:rgba(76,175,80,0.35);
-  --hl-blue:rgba(33,150,243,0.35);   --hl-pink:rgba(233,30,99,0.35);
+  --on-primary:#000000;
 }
 .theme-high-contrast {
   --bg:#ffffff; --bg-rgb:255,255,255; --card:#ffffff; --text:#000000; --muted:#222; --border:#000000;
   --primary:#0033cc; --primary-dim:#0022aa; --sidebar-bg:#f0f0f0; --sidebar-bg-rgb:240,240,240; --sidebar-active:#cfd8ff;
-  --hl-yellow:rgba(255,255,0,0.85);  --hl-green:rgba(0,255,0,0.65);
-  --hl-blue:rgba(0,170,255,0.65);    --hl-pink:rgba(255,0,170,0.65);
+  --on-primary:#ffffff;
 }
 
 /* ─── Base reset ────────────────────────────────────────────────────── */
@@ -3106,9 +3221,9 @@ body { display: flex; flex-direction: column; min-height: 100vh; transition: bac
   background: var(--card);
   border-bottom: 1px solid var(--border);
   position: fixed; top: 0; left: 0; right: 0; z-index: 20;
-  transition: transform 0.25s ease;
+  transition: transform 0.25s ease, visibility 0s linear 0.25s;
 }
-.topbar.hidden { transform: translateY(-100%); }
+.topbar.hidden { transform: translateY(-100%); visibility: hidden; }
 .topbar h1 { font-size: 1.05rem; margin: 0; font-weight: 600; flex: 0 0 auto; }
 .topbar #search {
   margin-left: auto; padding: 0.5rem 0.9rem;
@@ -3117,7 +3232,7 @@ body { display: flex; flex-direction: column; min-height: 100vh; transition: bac
   width: 380px; max-width: 45%;
   outline: none; transition: border-color 0.15s, box-shadow 0.15s;
 }
-.topbar #search::placeholder { color: var(--muted); opacity: 0.8; }
+.topbar #search::placeholder { color: var(--muted); opacity: 1; }
 .topbar #search:focus { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-dim); }
 .icon-btn {
   background: none; border: 1px solid var(--border);
@@ -3144,9 +3259,10 @@ main { flex: 1; display: flex; min-height: 0; margin-top: 49px; }
   backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
   box-shadow: 0 12px 40px rgba(0,0,0,0.25);
   transform: translateX(calc(-100% - 8px));
-  transition: transform 0.2s ease-out;
+  visibility: hidden;
+  transition: transform 0.2s ease-out, visibility 0s linear 0.2s;
 }
-#sidebar.open { transform: translateX(0); }
+#sidebar.open { transform: translateX(0); visibility: visible; transition: transform 0.2s ease-out, visibility 0s; }
 body.sidebar-right #sidebar {
   left: auto; right: 8px;
   transform: translateX(calc(100% + 8px));
@@ -3233,7 +3349,7 @@ body.sidebar-right #sidebar.open { transform: translateX(0); }
 #content.reader .ic-match {
   background: rgba(255, 165, 0, 0.45); padding: 0 1px; border-radius: 2px;
 }
-#content.reader .ic-match.cur { background: rgba(255, 80, 0, 0.75); color: white; }
+#content.reader .ic-match.cur { background: rgba(190, 55, 0, 0.9); color: white; }
 
 /* ─── Ghost toolbar ─────────────────────────────────────────────────── */
 #content .toolbar {
@@ -3251,7 +3367,7 @@ body.sidebar-right #sidebar.open { transform: translateX(0); }
 }
 #content .toolbar button:hover:not(:disabled) { background: var(--border); }
 #content .toolbar button:disabled { opacity: 0.3; cursor: not-allowed; }
-#content .toolbar button.active { background: var(--primary); color: white; }
+#content .toolbar button.active { background: var(--primary); color: var(--on-primary, #fff); }
 #content .toolbar #chapter-progress {
   flex: 1; text-align: center; font-size: 0.8rem; color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -3309,7 +3425,7 @@ body.sidebar-right #sidebar.open { transform: translateX(0); }
 #content .card .actions { margin-top: 0.6rem; display: flex; gap: 0.4rem; }
 #content .vault-list .card h3 { font-family: monospace; }
 #content .card button {
-  background: var(--primary); color: white; border: 0;
+  background: var(--primary); color: var(--on-primary, #fff); border: 0;
   padding: 0.5rem 0.9rem; border-radius: 6px; cursor: pointer; font-size: 0.92rem;
 }
 #content .card button:hover { opacity: 0.92; }
@@ -3338,7 +3454,7 @@ body.sidebar-right #sidebar.open { transform: translateX(0); }
 .modal-header button { background: none; border: 0; font-size: 1.3rem; cursor: pointer; color: var(--muted); }
 .modal-body { padding: 1rem; }
 .modal-footer { padding: 0.8rem 1rem; border-top: 1px solid var(--border); text-align: right; }
-.modal-footer button { background: var(--primary); color: white; border: 0; padding: 0.4rem 0.9rem; border-radius: 6px; cursor: pointer; }
+.modal-footer button { background: var(--primary); color: var(--on-primary, #fff); border: 0; padding: 0.4rem 0.9rem; border-radius: 6px; cursor: pointer; }
 
 .setting-row { display: grid; grid-template-columns: 1fr auto; gap: 0.6rem; align-items: center; margin-bottom: 0.7rem; }
 .setting-row label { font-size: 0.9rem; }
@@ -3400,7 +3516,6 @@ body.sidebar-right #sidebar.open { transform: translateX(0); }
 
 /* ─── Mobile (≤ 720px) ─────────────────────────────────────────────── */
 @media (max-width: 720px) {
-  #open-settings { display: inline-block; }
   .topbar h1 { font-size: 0.95rem; }
   .topbar #search { width: 170px; font-size: 0.88rem; }
   #sidebar { position: fixed; top: 49px; bottom: 0; left: 0; right: auto;
@@ -3411,13 +3526,12 @@ body.sidebar-right #sidebar.open { transform: translateX(0); }
   #content { padding: 0.75rem; }
   #content.reader { padding: 0.5rem 0.75rem; }
   #content .toolbar { padding: 0.4rem; }
-  .theme-grid { grid-template-columns: repeat(4, 1fr); }
   .setting-row { grid-template-columns: 1fr; gap: 0.3rem; }
   .setting-row input[type="range"] { width: 100%; }
 }
 
 /* ─── Zen mode ──────────────────────────────────────────────────────── */
-body.zen .topbar { transform: translateY(-100%); }
+body.zen .topbar { transform: translateY(-100%); visibility: hidden; }
 body.zen #sidebar { display: none; }
 body.zen #content .toolbar { display: none; }
 body.zen .ic-search { display: none; }
@@ -3454,10 +3568,69 @@ body.zen main { margin-top: 0; }
 .end-book-card h2 { margin: 0 0 0.5rem; font-size: 1.2rem; }
 .end-book-card p { color: var(--muted); margin: 0 0 1rem; font-size: 0.95rem; }
 .end-book-card button {
-  background: var(--primary); color: white; border: 0;
+  background: var(--primary); color: var(--on-primary, #fff); border: 0;
   padding: 0.5rem 1.2rem; border-radius: 6px; cursor: pointer; font-size: 0.95rem;
 }
 .end-book-card button:hover { opacity: 0.9; }
+
+/* ─── Focus, import dropzone, empty library, motion/print ───────────── */
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.ic-search:focus-within { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-dim); }
+.zen-exit {
+  display: none; position: fixed; top: 0.7rem; right: 0.7rem; z-index: 120;
+  width: 40px; height: 40px; align-items: center; justify-content: center;
+  background: var(--card); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; cursor: pointer; font-size: 1.1rem;
+}
+body.zen .zen-exit { display: flex; }
+.drop-overlay {
+  position: fixed; inset: 12px; z-index: 200; display: flex;
+  align-items: center; justify-content: center; text-align: center;
+  border: 3px dashed var(--primary); border-radius: 16px;
+  background: rgba(var(--bg-rgb), 0.88); color: var(--text);
+  font-size: 1.4rem; font-weight: 600; pointer-events: none;
+}
+.empty-library { max-width: 560px; margin: 3rem auto; text-align: center; padding: 0 1rem; }
+.empty-library h2 { margin-bottom: 0.6rem; }
+.empty-library .hint { color: var(--muted); font-size: 0.9rem; line-height: 1.6; margin-top: 1.2rem; }
+.primary-btn {
+  background: var(--primary); color: var(--on-primary, #fff); border: 0;
+  padding: 0.6rem 1.2rem; border-radius: 6px; cursor: pointer; font-size: 0.95rem;
+}
+.primary-btn:hover { opacity: 0.92; }
+@keyframes smoltome-pulse { 0%, 100% { opacity: 0.7; } 50% { opacity: 1; } }
+.loading { animation: smoltome-pulse 1.2s ease-in-out infinite; }
+.bm-item { display: flex; align-items: center; gap: 0.2rem; }
+.bm-item a { flex: 1; }
+.bm-delete {
+  background: none; border: 0; color: var(--muted); cursor: pointer;
+  padding: 0.3rem 0.45rem; border-radius: 6px; font-size: 0.85rem; flex: 0 0 auto;
+}
+.bm-delete:hover { color: var(--text); background: var(--border); }
+.zoom-modal { display: block; overflow: auto; text-align: center; }
+.zoom-modal img { display: block; margin: 0 auto; max-width: 220%; max-height: none; }
+.topbar:not(.hidden) { transition: transform 0.25s ease, visibility 0s; }
+@media (max-width: 720px) {
+  #sidebar { transition: transform 0.18s ease-out, visibility 0s linear 0.18s; }
+  #sidebar.open { transition: transform 0.18s ease-out, visibility 0s; }
+}
+@media (pointer: coarse) {
+  .icon-btn { min-width: 40px; min-height: 40px; }
+  #content .toolbar button { min-height: 40px; padding: 0.55rem 0.7rem; }
+  #sidebar a { padding: 0.65rem 0.7rem; }
+  .bm-delete { min-width: 40px; min-height: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+  html { scroll-behavior: auto !important; }
+}
+@media print {
+  .topbar, #sidebar, .toolbar, #read-progress, .ic-search, .drop-overlay { display: none !important; }
+  body { background: #fff !important; color: #000 !important; }
+  main { margin: 0 !important; display: block !important; }
+  #content { overflow: visible !important; height: auto !important; }
+  #content.reader { max-width: none; }
+}
 """
 
 INDEX_JS = r"""(function() {
@@ -3495,6 +3668,7 @@ INDEX_JS = r"""(function() {
     appendQueue: Promise.resolve(),
     scrollListener: null,
     navGen: 0,
+    _bmSeq: 0,
   };
 
   // ──────────────────────────────────────────────────────────────── //
@@ -3515,6 +3689,20 @@ INDEX_JS = r"""(function() {
       else e.appendChild(c);
     }
     return e;
+  }
+  function makeActivatable(elm, fn) {
+    if (elm.tagName === 'BUTTON') return elm;  // native keyboard activation
+    if (!elm.getAttribute('tabindex')) elm.setAttribute('tabindex', '0');
+    if (!elm.getAttribute('role')) elm.setAttribute('role', 'button');
+    elm.addEventListener('keydown', (e) => {
+      if (e.repeat) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        fn();
+      }
+    });
+    return elm;
   }
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, c => ({
@@ -3681,6 +3869,7 @@ INDEX_JS = r"""(function() {
         },
       }, el('div', { class: 'preview' }), label);
       themeGrid.appendChild(sw);
+      makeActivatable(sw, () => sw.click());
     });
     body.appendChild(themeGrid);
 
@@ -3707,7 +3896,8 @@ INDEX_JS = r"""(function() {
   }
   function closeSettings() {
     if (!settingsModal) return;
-    settingsModal.remove(); settingsModal = null;
+    if (settingsModal._dismiss) settingsModal._dismiss();
+    else { settingsModal.remove(); settingsModal = null; }
   }
   function settingRow(label, input) {
     const valEl = el('span', { class: 'value' }, input.dataset.display || '');
@@ -3716,7 +3906,8 @@ INDEX_JS = r"""(function() {
       const v = input.type === 'range' ? parseFloat(input.value) : input.value;
       saveSettings({ [input.name]: v });
     });
-    return el('div', { class: 'setting-row' }, el('label', null, label), valEl, input);
+    if (input.name && !input.id) input.id = 'set-' + input.name;
+    return el('div', { class: 'setting-row' }, el('label', { for: input.id || null }, label), valEl, input);
   }
   function select(name, opts, current) {
     const s = el('select', { name });
@@ -3753,18 +3944,42 @@ INDEX_JS = r"""(function() {
   //  Generic modal                                                    //
   // ──────────────────────────────────────────────────────────────── //
   function modal(title, body, footer) {
-    const dismiss = () => { overlay.remove(); if (settingsModal === overlay) settingsModal = null; };
-    const close = el('button', { onclick: dismiss }, '\u00d7');
+    const prevFocus = document.activeElement;
+    const dismiss = () => {
+      overlay.remove();
+      if (settingsModal === overlay) settingsModal = null;
+      if (prevFocus && prevFocus.focus) prevFocus.focus();
+    };
+    const close = el('button', { onclick: dismiss, 'aria-label': 'Close' }, '\u00d7');
     const header = el('div', { class: 'modal-header' }, el('h2', null, title), close);
-    const m = el('div', { class: 'modal' }, header, body,
+    const m = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, header, body,
                  footer ? el('div', { class: 'modal-footer' }, footer) : null);
     const overlay = el('div', {
       class: 'modal-overlay',
       onclick: (e) => { if (e.target === overlay) dismiss(); },
     }, m);
+    overlay._dismiss = dismiss;
     document.body.appendChild(overlay);
-    overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') dismiss(); });
-    setTimeout(() => { const f = m.querySelector('input,select,textarea,button'); if (f) f.focus(); }, 0);
+    overlay.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); dismiss(); }
+      else if (e.key === 'Tab') {
+        const f = Array.from(m.querySelectorAll(
+          'button,input,select,textarea,a[href],[tabindex]:not([tabindex="-1"])'))
+          .filter(x => !x.disabled);
+        if (!f.length) return;
+        if (e.shiftKey && document.activeElement === f[0]) {
+          e.preventDefault(); f[f.length - 1].focus();
+        } else if (!e.shiftKey && document.activeElement === f[f.length - 1]) {
+          e.preventDefault(); f[0].focus();
+        }
+      }
+    });
+    setTimeout(() => {
+      const f = m.querySelector('input,select,textarea') ||
+                m.querySelector('.modal-body button, .modal-footer button') ||
+                m.querySelector('button');
+      if (f) f.focus();
+    }, 0);
     return overlay;
   }
 
@@ -3778,7 +3993,7 @@ INDEX_JS = r"""(function() {
         const list = await api('/api/vault/' + encodeURIComponent(state.vault) +
                                '/book/' + encodeURIComponent(state.book) +
                                '/bookmarks?chapter=' + encodeURIComponent(chapter));
-        return Array.isArray(list) ? list : [];
+        return Array.isArray(list) ? list.map(it => ({...it, chapter: chapter})) : [];
       } catch (_) { return []; }
     },
     add: async function(chapter, label, anchor) {
@@ -3802,17 +4017,32 @@ INDEX_JS = r"""(function() {
     const label  = (state.catalog.chapters[idx].title) || ('Chapter ' + (idx + 1));
     try {
       const b = await BM.add(chFile, label, anchor);
-      state.bookmarks.push(b);
+      state._bmSeq++;  // invalidate in-flight bookmark loads
+      state.bookmarks.push({...b, chapter: chFile});
+      renderBookmarksInSidebar();
       toast('Bookmark saved: ' + label);
     } catch (err) { alert('Bookmark failed: ' + err.message); }
   }
   function toast(msg) {
-    const t = el('div', { style: 'position:fixed;bottom:1.5rem;left:50%;transform:translateX(-50%);' +
-                                'background:var(--card);color:var(--text);border:1px solid var(--border);' +
-                                'border-radius:6px;padding:0.5rem 1rem;z-index:300;box-shadow:0 4px 12px rgba(0,0,0,0.3);' },
+    const stacked = document.querySelectorAll('.toast-message').length;
+    const t = el('div', { class: 'toast-message', role: 'status', 'aria-live': 'polite',
+      style: 'position:fixed;bottom:' + (1.5 + stacked * 3) + 'rem;left:50%;transform:translateX(-50%);' +
+             'background:var(--card);color:var(--text);border:1px solid var(--border);' +
+             'border-radius:6px;padding:0.5rem 1rem;z-index:300;box-shadow:0 4px 12px rgba(0,0,0,0.3);' },
       msg);
     document.body.appendChild(t);
     setTimeout(() => t.remove(), 2200);
+  }
+  function showLoading(ct, msg) {
+    ct.innerHTML = '';
+    ct.appendChild(el('p', { class: 'placeholder loading', role: 'status' }, msg || 'Loading\u2026'));
+  }
+  function showError(ct, err, retry) {
+    ct.innerHTML = '';
+    const wrap = el('div', { class: 'placeholder', role: 'alert' });
+    wrap.appendChild(el('p', null, 'Something went wrong: ' + (err && err.message ? err.message : err)));
+    if (retry) wrap.appendChild(el('button', { class: 'primary-btn', onclick: retry }, 'Retry'));
+    ct.appendChild(wrap);
   }
 
   // ──────────────────────────────────────────────────────────────── //
@@ -3895,6 +4125,7 @@ INDEX_JS = r"""(function() {
       pct = ((state.chapterIndex + localFrac) / state.catalog.chapters.length) * 100;
     }
     bar.style.width = Math.min(100, pct) + '%';
+    bar.setAttribute('aria-valuenow', String(Math.round(Math.min(100, pct))));
   }
 
   // ──────────────────────────────────────────────────────────────── //
@@ -3905,7 +4136,8 @@ INDEX_JS = r"""(function() {
     document.querySelector('.topbar').classList.remove('hidden');
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (!document.querySelector('.modal-overlay, .zoom-modal')) {
+      if (!document.querySelector('.modal-overlay, .zoom-modal') &&
+          !document.querySelector('.topbar:focus-within')) {
         document.querySelector('.topbar').classList.add('hidden');
       }
     }, 3500);
@@ -3939,12 +4171,17 @@ INDEX_JS = r"""(function() {
   let searchMatches = [], searchIdx = -1, searchPanel = null;
   let searchQuery = '', searchScopeIdx = -1;
   function openInChapterSearch() {
+    if (searchPanel && !searchPanel.isConnected) {
+      searchPanel = null;
+      searchMatches = []; searchIdx = -1;
+      searchQuery = ''; searchScopeIdx = -1;
+    }
     if (searchPanel) { closeInChapterSearch(); return; }
     const input = el('input', { type: 'search', placeholder: 'Find in current chapter…', autocomplete: 'off' });
     const count = el('span', { class: 'count' }, '');
-    const prev  = el('button', { onclick: () => findInChapter(input.value, -1) }, '\u2191');
-    const next  = el('button', { onclick: () => findInChapter(input.value, +1) }, '\u2193');
-    const close = el('button', { onclick: closeInChapterSearch }, '\u2715');
+    const prev  = el('button', { onclick: () => findInChapter(input.value, -1), 'aria-label': 'Previous match' }, '\u2191');
+    const next  = el('button', { onclick: () => findInChapter(input.value, +1), 'aria-label': 'Next match' }, '\u2193');
+    const close = el('button', { onclick: closeInChapterSearch, 'aria-label': 'Close find' }, '\u2715');
     searchPanel = el('div', { class: 'ic-search' }, input, count, prev, next, close);
     const c = document.getElementById('content');
     c.insertBefore(searchPanel, c.firstChild.nextSibling);
@@ -4038,7 +4275,10 @@ INDEX_JS = r"""(function() {
     if (searchIdx >= searchMatches.length) searchIdx = 0;
     const m = searchMatches[searchIdx];
     m.classList.add('cur');
-    m.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    m.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      block: 'center'
+    });
     searchPanel.querySelector('.count').textContent = (searchIdx + 1) + '/' + searchMatches.length;
   }
   function escapeRegex(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -4046,16 +4286,23 @@ INDEX_JS = r"""(function() {
   // ──────────────────────────────────────────────────────────────── //
   //  Image zoom                                                       //
   // ──────────────────────────────────────────────────────────────── //
+  function openZoom(img) {
+    const src = img.getAttribute('src');
+    if (!src) return;
+    const zoom = el('div', { class: 'zoom-modal', role: 'dialog', 'aria-label': 'Image preview', onclick: () => zoom.remove() },
+      el('img', { src, alt: img.getAttribute('alt') || '' }));
+    document.body.appendChild(zoom);
+  }
   function bindImageZoom() {
     document.addEventListener('click', (e) => {
       const img = e.target.closest('#content.reader img');
-      if (!img) return;
-      if (img.closest('.zoom-modal')) return;
-      const src = img.getAttribute('src');
-      if (!src) return;
-      const zoom = el('div', { class: 'zoom-modal', onclick: () => zoom.remove() },
-                      el('img', { src }));
-      document.body.appendChild(zoom);
+      if (!img || img.closest('.zoom-modal')) return;
+      openZoom(img);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const img = e.target.closest && e.target.closest('#content.reader img');
+      if (img && !img.closest('.zoom-modal')) openZoom(img);
     });
   }
 
@@ -4071,16 +4318,37 @@ INDEX_JS = r"""(function() {
         if (document.querySelector('.modal-overlay, .zoom-modal') ||
             settingsModal || searchPanel) {
           closeSettings(); closeInChapterSearch();
-          document.querySelectorAll('.modal-overlay, .zoom-modal').forEach(m => m.remove());
+          document.querySelectorAll('.modal-overlay, .zoom-modal').forEach(m => {
+            if (m._dismiss) m._dismiss(); else m.remove();
+          });
           return;
         }
         const sb = document.getElementById('sidebar');
         if (sb && sb.classList.contains('open')) { sb.classList.remove('open'); return; }
-        // Toggle zen mode
-        document.body.classList.toggle('zen');
+        // Esc never enters zen (it used to, trapping users with no chrome);
+        // when zen is active and nothing is layered, Esc exits it.
+        if (document.body.classList.contains('zen')) { toggleZen(false); return; }
         return;
       }
       if (inField) return;
+
+      // Modal open: only theme digits (deliberate settings shortcut) pass.
+      if (document.querySelector('.modal-overlay') &&
+          !(e.key >= '1' && e.key <= '8')) return;
+
+      if (e.key.toLowerCase() === 'z' && !e.metaKey && !e.ctrlKey) {
+        toggleZen();
+        return;
+      }
+
+      // Reader-only keys must not hijack native scrolling outside the reader.
+      const reading = !!document.querySelector('#reader-body');
+      if (!reading && (e.key === 'b' || e.key === 'B' ||
+          ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown',' ','Home','End','/'].includes(e.key))) {
+        return;
+      }
+
+      if (e.key === ' ' && e.target.closest && e.target.closest('button')) return;
 
       // Quick themes 1-8
       if (e.key >= '1' && e.key <= '8' && !e.metaKey && !e.ctrlKey) {
@@ -4131,6 +4399,7 @@ INDEX_JS = r"""(function() {
       ['1 \u2013 8',                'quick-switch theme'],
       [',',                         'open settings'],
       ['?',                         'this overlay'],
+      ['z',                         'toggle zen mode'],
       ['Esc',                       'close any panel'],
     ];
     for (const [k, d] of rows) {
@@ -4153,6 +4422,7 @@ INDEX_JS = r"""(function() {
       start.t = Date.now();
     }, { passive: true });
     c.addEventListener('touchend', (e) => {
+      if (!document.querySelector('#reader-body')) return;
       if (e.changedTouches.length !== 1) return;
       const dx = e.changedTouches[0].clientX - start.x;
       const dy = e.changedTouches[0].clientY - start.y;
@@ -4181,7 +4451,7 @@ INDEX_JS = r"""(function() {
       // If not, do a fresh load of it (no appended preceding chapters).
       const ct = document.getElementById('content');
       const block = ct.querySelector('[data-chapter-idx="' + (cur - 1) + '"]');
-      if (block) { ct.scrollTop = block.offsetTop; state.chapterIndex = cur - 1; }
+      if (block) { ct.scrollTop = block.offsetTop; state.chapterIndex = cur - 1; highlightActiveChapter(); }
       else loadChapter(cur - 1);
     } else if (cur > 0) loadChapter(cur - 1);
   }
@@ -4200,6 +4470,80 @@ INDEX_JS = r"""(function() {
   // ──────────────────────────────────────────────────────────────── //
   //  Views: vaults, book list, reader sidebar, chapter loader        //
   // ──────────────────────────────────────────────────────────────── //
+  function openFilePicker() {
+    const f = document.getElementById('file-input');
+    if (f) f.click();
+  }
+  async function handleFiles(fileList) {
+    const files = Array.from(fileList || []).filter(f => /\.epub$/i.test(f.name));
+    if (!files.length) {
+      if (fileList && fileList.length) toast('Only .epub files can be imported');
+      return;
+    }
+    let added = 0;
+    for (const file of files) {
+      toast('Converting \u201c' + file.name + '\u201d\u2026');
+      try {
+        const res = await fetch('/api/import', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/epub+zip',
+            'X-Filename': encodeURIComponent(file.name),
+            'X-Vault': state.vault || '',
+          },
+          body: file,
+        });
+        if (!res.ok) {
+          let msg = 'HTTP ' + res.status;
+          try { const j = await res.json(); if (j.error) msg = j.error; } catch(_){}
+          throw new Error(msg);
+        }
+        const entry = await res.json();
+        added++;
+        toast('Added \u201c' + (entry.title || file.name) + '\u201d to your library');
+      } catch (err) {
+        toast('Import failed (' + file.name + '): ' + err.message);
+      }
+    }
+    if (added) {
+      clearReadingState();
+      setTimeout(() => location.reload(), 600);
+    }
+  }
+  function bindImportUI() {
+    const btn = document.getElementById('add-book');
+    if (btn) btn.addEventListener('click', openFilePicker);
+    const zx = document.getElementById('zen-exit');
+    if (zx) zx.addEventListener('click', () => toggleZen(false));
+    const input = document.getElementById('file-input');
+    if (input) input.addEventListener('change', (e) => {
+      handleFiles(e.target.files);
+      e.target.value = '';
+    });
+    const overlay = el('div', { id: 'drop-overlay', class: 'drop-overlay' },
+      'Drop EPUB files to add to your library');
+    overlay.style.display = 'none';
+    document.body.appendChild(overlay);
+    let dragDepth = 0;
+    window.addEventListener('dragenter', (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        dragDepth++;
+        overlay.style.display = 'flex';
+      }
+    });
+    window.addEventListener('dragover', (e) => { e.preventDefault(); });
+    window.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) overlay.style.display = 'none';
+    });
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      overlay.style.display = 'none';
+      handleFiles(e.dataTransfer.files);
+    });
+  }
+
   function buildShell() {
     const root = document.getElementById('app');
     const sb   = el('aside', { id: 'sidebar' });
@@ -4215,6 +4559,10 @@ INDEX_JS = r"""(function() {
         sb.classList.remove('open');
       }
     });
+    toggle.setAttribute('aria-expanded', 'false');
+    new MutationObserver(() => {
+      toggle.setAttribute('aria-expanded', sb.classList.contains('open') ? 'true' : 'false');
+    }).observe(sb, { attributes: true, attributeFilter: ['class'] });
     document.getElementById('open-settings').addEventListener('click', openSettings);
     let searchSeq = 0, searchTimer = null;
     document.getElementById('search').addEventListener('input', (e) => {
@@ -4222,7 +4570,28 @@ INDEX_JS = r"""(function() {
       if (!state.vault) return;
       const mySeq = ++searchSeq;
       clearTimeout(searchTimer);
-      if (!q) { renderBookList(state.books); return; }
+      if (!q) {
+        if (state._preSearch && state._preSearch.bookId === state.book &&
+            state._preSearch.vault === state.vault && state.book && state.catalog) {
+          const pre = state._preSearch;
+          state._preSearch = null;
+          loadChapter(pre.chapter, pre.scroll);
+        } else {
+          state._preSearch = null;
+          renderBookList(state.books);
+        }
+        return;
+      }
+      if (!state._preSearch && document.querySelector('#reader-body')) {
+        let ch = state.chapterIndex || 0, sc = 0;
+        if (state.infiniteScroll) {
+          const info = activeChapterInfo();
+          ch = info.idx; sc = info.local;
+        } else {
+          sc = document.getElementById('content').scrollTop;
+        }
+        state._preSearch = {chapter: ch, scroll: sc, bookId: state.book, vault: state.vault};
+      }
       searchTimer = setTimeout(() => {
         if (mySeq !== searchSeq) return;
         const scope = 'all';
@@ -4258,11 +4627,12 @@ INDEX_JS = r"""(function() {
     state.settings = await loadSettings();
     applySettings(state.settings);
     document.getElementById('sidebar').classList.remove('open');
+    showLoading(document.getElementById('content'), 'Loading books\u2026');
     try {
       state.books = await api('/api/vault/' + encodeURIComponent(name) + '/books');
       renderBookList(state.books);
     } catch (err) {
-      document.getElementById('content').innerHTML = '<p class="placeholder">' + err.message + '</p>';
+      showError(document.getElementById('content'), err, () => selectVault(name));
     }
   }
 
@@ -4276,6 +4646,7 @@ INDEX_JS = r"""(function() {
       '<a data-id="' + escapeHtml(b.book_id) + '">' + escapeHtml(b.title) + '</a>'
     ).join('');
     sb.querySelectorAll('a[data-id]').forEach(a => {
+      makeActivatable(a, () => a.click());
       a.addEventListener('click', () => { sb.classList.remove('open'); openBook(a.dataset.id); });
     });
     ct.className = '';
@@ -4301,6 +4672,7 @@ INDEX_JS = r"""(function() {
         '<p>by ' + escapeHtml(b.author || 'Unknown') + '</p></div>';
     }).join('') + '</div>';
     ct.querySelectorAll('.book-item').forEach(item => {
+      makeActivatable(item, () => openBook(item.dataset.id));
       item.addEventListener('click', () => { openBook(item.dataset.id); });
     });
   }
@@ -4315,6 +4687,7 @@ INDEX_JS = r"""(function() {
       '<a data-id="' + escapeHtml(b.book_id) + '">' + escapeHtml(b.title) + '</a>'
     ).join('');
     sb.querySelectorAll('a[data-id]').forEach(a => {
+      makeActivatable(a, () => a.click());
       a.addEventListener('click', () => { sb.classList.remove('open'); openBook(a.dataset.id); });
     });
     ct.className = '';
@@ -4327,7 +4700,8 @@ INDEX_JS = r"""(function() {
     let html = '';
 
     if ((data.content_matches || []).length) {
-      html += '<h2 style="margin-top:0;">Matches in text</h2>';
+      html += '<h2 style="margin-top:0;">Matches in text' +
+        ((state.book && state.catalog) ? ' — in this book' : '') + '</h2>';
       html += '<div class="content-matches">';
       data.content_matches.forEach(m => {
         const cardId = 'cm-' + escapeHtml(m.book_id) + '-' + escapeHtml(m.chapter_file);
@@ -4371,6 +4745,7 @@ INDEX_JS = r"""(function() {
     ct.innerHTML = html;
 
     ct.querySelectorAll('.book-item').forEach(item => {
+      makeActivatable(item, () => openBook(item.dataset.id));
       item.addEventListener('click', () => { openBook(item.dataset.id); });
     });
 
@@ -4381,14 +4756,26 @@ INDEX_JS = r"""(function() {
         if (!bid || !chFile) return;
         await openBook(bid, chFile);
       });
+      makeActivatable(card, () => card.click());
     });
   }
 
   async function openBook(bookId, targetChapterFile) {
     state.book = bookId;
     saveReadingState(state.vault, bookId);
+    state._preSearch = null;
+    state.catalog = null;
+    state.currentChapter = null;
+    state.chapterIndex = 0;
+    closeInChapterSearch();
+    if (state.scrollListener) {
+      const ct0 = document.getElementById('content');
+      if (ct0) ct0.removeEventListener('scroll', state.scrollListener);
+      state.scrollListener = null;
+    }
     const sb = document.getElementById('sidebar');
     sb.classList.remove('open');
+    showLoading(document.getElementById('content'), 'Loading book\u2026');
     try {
       state.catalog = await api('/api/vault/' + encodeURIComponent(state.vault) +
                                 '/book/' + encodeURIComponent(bookId) + '/catalog');
@@ -4413,7 +4800,7 @@ INDEX_JS = r"""(function() {
         ct.innerHTML = '<p class="placeholder">This book has no chapters.</p>';
       }
     } catch (err) {
-      document.getElementById('content').innerHTML = '<p class="placeholder">' + err.message + '</p>';
+      showError(document.getElementById('content'), err, () => openBook(bookId, targetChapterFile));
     }
   }
 
@@ -4433,7 +4820,9 @@ INDEX_JS = r"""(function() {
       '<h3 class="bm-heading" style="display:none;">Bookmarks</h3>' +
       '<div class="bm-list"></div>' +
       '<button class="sidebar-pos-toggle" title="Toggle sidebar position">\u21c4 ' + (pos === 'left' ? 'Right' : 'Left') + '</button>';
-    sb.querySelector('#back-to-books').addEventListener('click', () => {
+    const backEl = sb.querySelector('#back-to-books');
+    makeActivatable(backEl, () => backEl.click());
+    backEl.addEventListener('click', () => {
       savePositionNow(); clearReadingState(); renderBookList(state.books);
     });
     sb.querySelectorAll('a[data-idx]').forEach(a => {
@@ -4441,6 +4830,7 @@ INDEX_JS = r"""(function() {
         sb.classList.remove('open');
         loadChapter(parseInt(a.dataset.idx, 10));
       });
+      makeActivatable(a, () => a.click());
     });
     // Position toggle button
     sb.querySelector('.sidebar-pos-toggle').addEventListener('click', () => {
@@ -4460,6 +4850,7 @@ INDEX_JS = r"""(function() {
     document.querySelectorAll('#sidebar a[data-idx]').forEach(a => {
       a.classList.toggle('active', parseInt(a.dataset.idx, 10) === state.chapterIndex);
     });
+    updateToolbarButtons();
   }
 
   function markReadChapters() {
@@ -4523,7 +4914,7 @@ INDEX_JS = r"""(function() {
         );
         ct.appendChild(endCard);
       }
-    } catch (err) { ct.innerHTML = '<p class="placeholder">' + err.message + '</p>'; }
+    } catch (err) { if (gen !== state.navGen) return; showError(ct, err, () => loadChapter(idx, restoreScroll)); }
   }
   async function loadChapterInfinite(idx, restoreScroll) {
     const gen = state.navGen;
@@ -4536,6 +4927,7 @@ INDEX_JS = r"""(function() {
     ct.appendChild(buildReaderToolbar(ch));
     const body = el('div', { id: 'reader-body', class: 'infinite' });
     ct.appendChild(body);
+    body.innerHTML = '<p class="placeholder loading" role="status">Loading chapter\u2026</p>';
     state.appendedIdx = -1;
     try {
       await appendChapter(idx);
@@ -4560,13 +4952,14 @@ INDEX_JS = r"""(function() {
           markReadChapters();
           const prog = document.getElementById('chapter-progress');
           if (prog) prog.textContent = (state.chapterIndex + 1) + '/' + state.catalog.chapters.length;
+          loadBookmarksFor(state.catalog.chapters[info.idx].file);
         }
         savePositionDebounced();
         updateProgressBar();
         resetIdleTimer();
       };
       ct.addEventListener('scroll', state.scrollListener);
-    } catch (err) { ct.innerHTML = '<p class="placeholder">' + err.message + '</p>'; }
+    } catch (err) { if (gen !== state.navGen) return; showError(ct, err, () => loadChapter(idx, restoreScroll)); }
   }
   async function appendChapter(idx) {
     if (!state.catalog || !state.catalog.chapters || !state.catalog.chapters[idx]) return false;
@@ -4603,10 +4996,10 @@ INDEX_JS = r"""(function() {
     if (!body) return false;
     // Remove any sentinels before appending so the new block sits at the end.
     body.querySelectorAll('.chapter-sentinel').forEach(s => s.remove());
+    body.querySelectorAll(':scope > .placeholder').forEach(p => p.remove());
     body.appendChild(block);
     state.appendedIdx = idx;
-    state.bookmarks = await BM.load(ch.file);
-    renderBookmarksInSidebar();
+    loadBookmarksFor(ch.file);
     // NOTE: sentinel is installed by the CALLER (loadChapterInfinite
     // for the initial open, or the IO callback for auto-load). Doing
     // it here would race with the IO callback and create duplicate
@@ -4664,18 +5057,41 @@ INDEX_JS = r"""(function() {
       return '<img ' + pre + 'src="' + newSrc + '"' + post + '>';
     });
   }
+  function toggleZen(force) {
+    const on = force !== undefined ? force : !document.body.classList.contains('zen');
+    document.body.classList.toggle('zen', on);
+    const btn = document.getElementById('zen-toggle-btn');
+    if (btn) btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  function updateToolbarButtons() {
+    const prev = document.getElementById('prev-chapter-btn');
+    const next = document.getElementById('next-chapter-btn');
+    if (!prev || !next || !state.catalog || !state.catalog.chapters) return;
+    prev.disabled = state.chapterIndex <= 0;
+    next.disabled = state.chapterIndex >= state.catalog.chapters.length - 1;
+  }
   function buildReaderToolbar(ch) {
     const bar = el('div', { class: 'toolbar' });
-    const prev = el('button', { onclick: () => prevChapter() }, '\u2190');
+    const prev = el('button', { id: 'prev-chapter-btn', 'aria-label': 'Previous chapter', onclick: () => prevChapter() }, '\u2190');
     if (state.chapterIndex === 0) prev.disabled = true;
-    const next = el('button', { onclick: () => nextChapter() }, '\u2192');
+    const next = el('button', { id: 'next-chapter-btn', 'aria-label': 'Next chapter', onclick: () => nextChapter() }, '\u2192');
     if (state.chapterIndex === state.catalog.chapters.length - 1) next.disabled = true;
     const progressTxt = el('span', { id: 'chapter-progress' },
       (state.chapterIndex + 1) + '/' + state.catalog.chapters.length);
-    const bmBtn = el('button', { onclick: quickBookmark, title: 'Bookmark' }, '\u2606');
+    const bmBtn = el('button', { onclick: quickBookmark, title: 'Bookmark', 'aria-label': 'Bookmark this spot' }, '\u2606');
+    const zenBtn = el('button', { id: 'zen-toggle-btn', 'aria-pressed': 'false', onclick: () => toggleZen(), title: 'Zen mode (z)', 'aria-label': 'Toggle zen mode' }, '\u263d');
     bar.appendChild(prev); bar.appendChild(next);
-    bar.appendChild(progressTxt); bar.appendChild(bmBtn);
+    bar.appendChild(progressTxt); bar.appendChild(bmBtn); bar.appendChild(zenBtn);
     return bar;
+  }
+  function loadBookmarksFor(chapterFile) {
+    const seq = ++state._bmSeq;
+    const bookAtCall = state.book;
+    BM.load(chapterFile).then(bm => {
+      if (seq !== state._bmSeq || state.book !== bookAtCall) return;
+      state.bookmarks = bm;
+      renderBookmarksInSidebar();
+    });
   }
   function renderBookmarksInSidebar() {
     const list = document.querySelector('#sidebar .bm-list');
@@ -4684,9 +5100,10 @@ INDEX_JS = r"""(function() {
     if (!state.bookmarks.length) { head.style.display = 'none'; list.innerHTML = ''; return; }
     head.style.display = '';
     list.innerHTML = state.bookmarks.map(b =>
-      '<a data-bm="' + escapeHtml(b.id) + '" data-anchor="' + b.anchor + '" data-chapter="' + escapeHtml(b.chapter) + '">' +
+      '<div class="bm-item"><a data-bm="' + escapeHtml(b.id) + '" data-anchor="' + b.anchor + '" data-chapter="' + escapeHtml(b.chapter) + '">' +
         escapeHtml(b.label) +
-      '</a>'
+      '</a><button type="button" class="bm-delete" data-bm-del="' + escapeHtml(b.id) +
+        '" aria-label="Delete bookmark ' + escapeHtml(b.label) + '" title="Delete bookmark">\u2715</button></div>'
     ).join('');
     list.querySelectorAll('a[data-bm]').forEach(a => {
       a.addEventListener('click', () => {
@@ -4703,6 +5120,21 @@ INDEX_JS = r"""(function() {
         }
       });
     });
+    list.querySelectorAll('button[data-bm-del]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.bmDel;
+        const bm = state.bookmarks.find(x => x.id === id);
+        if (confirm('Delete bookmark "' + (bm ? bm.label : '') + '"?')) {
+          try { await BM.remove(id); }
+          catch (err) { toast('Delete failed: ' + err.message); return; }
+          state.bookmarks = state.bookmarks.filter(x => x.id !== id);
+          renderBookmarksInSidebar();
+          toast('Bookmark deleted');
+        }
+      });
+      makeActivatable(btn, () => btn.click());
+    });
   }
 
   // ──────────────────────────────────────────────────────────────── //
@@ -4716,11 +5148,18 @@ INDEX_JS = r"""(function() {
   }
   function clearReadingState() {
     try { localStorage.removeItem('smoltome_reading'); } catch(_){}
+    state.book = null;
+    state.catalog = null;
+    state.currentChapter = null;
+    state._preSearch = null;
+    const bar = document.getElementById('read-progress');
+    if (bar) { bar.style.width = '0%'; bar.setAttribute('aria-valuenow', '0'); }
   }
   async function boot() {
     buildShell();
     window.addEventListener('beforeunload', savePositionNow);
     bindKeyboard(); bindGestures();
+    bindImportUI();
     bindImageZoom();
     bindIdleTimer();
     resetIdleTimer();
@@ -4728,8 +5167,18 @@ INDEX_JS = r"""(function() {
       const vaults = await api('/api/vaults');
       state.vaults = vaults;
       if (vaults.length === 0) {
-        document.getElementById('content').innerHTML =
-          '<p class="placeholder">No .vault files discovered in this directory.</p>';
+        const ct0 = document.getElementById('content');
+        ct0.className = '';
+        ct0.innerHTML =
+          '<div class="empty-library"><h2>Your library is empty</h2>' +
+          '<p>Drop EPUB files anywhere on this page, or pick them here:</p>' +
+          '<p><button id="empty-add" class="primary-btn">Add EPUB files</button></p>' +
+          '<p class="hint">smoltome creates <code>library.vault</code> next to the ' +
+          'server and converts your books automatically — no commands needed. ' +
+          'Prefer the terminal? Put <code>.epub</code> files in the server folder ' +
+          'and run <code>python3 smoltome.py</code> there.</p></div>';
+        const eb = document.getElementById('empty-add');
+        if (eb) eb.addEventListener('click', openFilePicker);
       } else if (vaults.length === 1) {
         state.vault = vaults[0].name;
         state.settings = await loadSettings();
@@ -4759,7 +5208,7 @@ INDEX_JS = r"""(function() {
         }
       }
     } catch (err) {
-      document.getElementById('content').innerHTML = '<p class="placeholder">' + err.message + '</p>';
+      showError(document.getElementById('content'), err, () => location.reload());
     }
   }
   boot();
@@ -4876,7 +5325,7 @@ def cli_convert(argv: List[str]) -> int:
     if vault_size is not None:
         log.info("  Vault:     %s", format_size(vault_size))
     log.info("Done.")
-    return 0
+    return 0 if book_entries else 1
 
 
 def _truncate_vault_trailing_zeros(vault_path: str) -> Optional[int]:
@@ -4945,15 +5394,22 @@ def cli_read(argv: List[str]) -> int:
             return 1
         vault_path = os.path.abspath(args.vault)
         root       = os.path.dirname(vault_path) or "."
-        _open_vault(os.path.splitext(os.path.basename(vault_path))[0], vault_path)
+        if not _open_vault(os.path.splitext(os.path.basename(vault_path))[0], vault_path):
+            log.error("Failed to open vault: %s", vault_path)
+            return 1
     else:
         for name, path in discover_vaults(root):
             _open_vault(name, path)
 
+    global _SERVER_ROOT
+    _SERVER_ROOT = root
+
     discovered = REGISTRY.all()
     if not discovered:
-        log.error("No .vault files found. Pass --vault or place one in %s.", root)
-        return 1
+        # Empty-library mode: the reader serves a dropzone page and the
+        # first imported EPUB creates library.vault (see /api/import).
+        log.warning("No .vault files found in %s — starting with an empty "
+                    "library. Drop EPUB files onto the page to add books.", root)
     total_books = sum(count for _, _, count in discovered)
     log.info("Vaults:     %d (%d book%s total)", len(discovered), total_books,
              "s" if total_books != 1 else "")
@@ -4976,7 +5432,7 @@ def cli_read(argv: List[str]) -> int:
     return 0
 
 
-def _open_vault(name: str, path: str) -> None:
+def _open_vault(name: str, path: str) -> bool:
     try:
         mgr = VaultManager(path)
         REGISTRY.add(name, mgr)
@@ -4984,8 +5440,18 @@ def _open_vault(name: str, path: str) -> None:
         book_count = len(catalog.get("books", [])) if catalog else 0
         log.info("Opened:     %s (%d book%s)", path, book_count,
                  "s" if book_count != 1 else "")
+        return True
     except Exception as exc:
         log.error("Failed to open '%s': %s", path, exc)
+        return False
+
+
+def _env_port() -> int:
+    try:
+        port = int(os.environ.get("SMOLTOME_PORT") or 8080)
+        return port if 1 <= port <= 65535 else 8080
+    except ValueError:
+        return 8080
 
 
 def _build_read_parser() -> argparse.ArgumentParser:
@@ -4993,7 +5459,7 @@ def _build_read_parser() -> argparse.ArgumentParser:
         prog="vault_reader",
         description="Zero-dependency web reader for smoltome libraries.",
     )
-    parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
+    parser.add_argument("--port", type=int, default=_env_port(), help="HTTP port (default: 8080, or $SMOLTOME_PORT)")
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     parser.add_argument("--vault", help="path to a single .vault file (else scan cwd)")
     parser.add_argument("--no-browser", action="store_true", help="do not open a browser tab")
@@ -5040,6 +5506,37 @@ def _build_index_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _smart_launch() -> int:
+    """No-arguments magic: convert EPUBs in this folder if there is no
+    library yet, then start the reader (empty-library dropzone if none)."""
+    vaults = discover_vaults(os.getcwd())
+    try:
+        epubs = [f for f in os.listdir(".")
+                 if f.lower().endswith(EPUB_EXT) and os.path.isfile(f)]
+    except OSError:
+        epubs = []
+    total_books = 0
+    for _name, path in vaults:
+        try:
+            mgr = VaultManager(path)
+            cat = load_global_catalog(mgr)
+            total_books += len(cat.get("books", [])) if cat else 0
+            mgr.close()
+        except Exception:
+            continue
+    if epubs and total_books == 0:
+        target = vaults[0][1] if vaults else "library.vault"
+        print(f"smoltome: found {len(epubs)} EPUB(s) here — converting "
+              f"into {os.path.basename(target)} …")
+        rc = cli_convert(["--vault", target, "--epub-dir", "."])
+        if rc != 0:
+            return rc
+    elif epubs:
+        print(f"smoltome: {len(epubs)} EPUB(s) in this folder not imported "
+              "(library exists) — drop them onto the reader page or use `convert`.")
+    return cli_read([])
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -5049,13 +5546,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     if base in ("epub2vault", "vault_reader"):
         argv = [base] + list(argv)
 
-    if not argv or argv[0] in ("-h", "--help"):
+    if not argv:
+        return _smart_launch()
+    if argv[0] in ("-h", "--help"):
         print("Usage: smoltome.py <command> [args]")
         print()
         print("Commands:")
         print("  convert   convert a folder of EPUBs into a .vault file")
         print("  read      serve books from one or more .vault files over HTTP")
         print("  index     rebuild the full-text search index for an existing vault")
+        print()
+        print("Run with no arguments for smart launch: convert EPUBs in this")
+        print("folder (if any), then start the reader. Or drop EPUB files")
+        print("onto the reader page anytime to add them to your library.")
         print()
         print("Run 'smoltome.py <command> --help' for command-specific options.")
         return 0
