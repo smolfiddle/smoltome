@@ -148,6 +148,8 @@ python3 smoltome.py read --host 0.0.0.0 --port 8080
 python3 smoltome.py read --no-browser
 ```
 
+With no `.vault` files in the folder, `read` still starts and serves an empty library — drop EPUB files onto the page to create `library.vault`. The port defaults to `8080`, or `$SMOLTOME_PORT` if set.
+
 If the script is symlinked to `vault_reader`, it automatically runs the `read` subcommand.
 
 ### Rebuilding Search Index
@@ -167,7 +169,7 @@ A `Makefile` is provided for directory-local workflows:
 | Command        | What it does                                                            |
 | -------------- | ----------------------------------------------------------------------- |
 | `make convert` | Finds `*.epub` in cwd and packs them into `library.vault`               |
-| `make serve`   | Finds the first `*.vault` in cwd and launches the reader on port `8080` |
+| `make serve`   | Finds the first `*.vault` in cwd and launches the reader (default port 8080) |
 | `make run`     | Smart launch: convert `.epub` files in cwd if needed, then read        |
 | `make clean`   | Removes `__pycache__`, `.mypy_cache`, and `*.pyc` files                 |
 
@@ -184,6 +186,7 @@ collections       -- directories (nested via parent_id)
 assets            -- file records with JSON manifests
 metadata          -- key/value tags per asset (filename, size, root_hash)
 chunks            -- deduplicated, optionally compressed blob store
+search_tokens     -- full-text search index (word -> positions per chapter)
 ```
 
 ### Asset Manifest (JSON)
@@ -251,7 +254,7 @@ Typography controls include font family (system / serif / mono), font size (12�
 
 ### Annotations
 
-- **Bookmark**: Press `b` or the toolbar star to save the current scroll position with the chapter title as the label. Right-click (or long-press) a bookmark in the sidebar to delete it.
+- **Bookmark**: Press `b` or the toolbar star to save the current scroll position with the chapter title as the label. Delete a bookmark with its ✕ button in the sidebar (right-click works too).
 
 ### Keyboard & Gestures
 
@@ -294,6 +297,7 @@ The reader communicates with the backend over a small REST API.
 | `GET` / `PUT`    | `/api/vault/{v}/book/{id}/position`         | Reading position              |
 | `GET` / `POST`   | `/api/vault/{v}/book/{id}/bookmarks`        | List / create bookmarks       |
 | `DELETE`         | `/api/vault/{v}/book/{id}/bookmarks/{bid}`  | Delete bookmark               |
+| `POST`           | `/api/import`                               | Import EPUB (raw body; `X-Filename` required, `X-Vault` when multiple vaults) |
 
 Password-protected vaults require `Authorization: Basic` with any username and the vault password.
 
@@ -320,7 +324,7 @@ The reader rewrites relative `<img src="...">` paths to vault API paths automati
 The global catalog merges entries by `book_id`. Re-converting updates the catalog but reuses existing deduplicated chunks, so storage cost is minimal—useful when you re-download a corrected volume and want to replace the old copy in-place.
 
 **Multi-volume series**
-Each volume gets its own `book_id` derived from the filename. Re-converting one volume doesn't touch the others. Infinite scroll works per-book; for cross-volume reading, use the sidebar to switch.
+Each volume gets its own `book_id` derived from the filename. Re-converting one volume doesn't touch the others. Infinite scroll works per-book; for cross-volume reading, head back to the library to pick the next volume.
 
 **Password prompt during convert**
 If the vault already has a password, the CLI will prompt up to 3 times. Use `--password` to provide it non-interactively.
