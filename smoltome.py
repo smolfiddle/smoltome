@@ -29,6 +29,7 @@ import base64
 import getpass
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -36,6 +37,7 @@ import math
 import mimetypes
 import os
 import pathlib
+import posixpath
 import queue
 import re
 import sqlite3
@@ -367,16 +369,21 @@ class ContentDefinedChunker:
         pos = 0
         read = file_obj.read
 
+        mv = None
         while True:
             # Refill the buffer when it runs low.
             if len(buf) - pos < max_s + stride:
+                # Release the memoryview first: buf.extend() below resizes the
+                # bytearray, which raises BufferError while a view is alive
+                # (short-read streams). Read errors propagate instead of
+                # silently truncating the asset.
+                if mv is not None:
+                    mv.release()
+                    mv = None
                 if pos > 0:
                     buf = buf[pos:]
                     pos = 0
-                try:
-                    data = read(read_buf_size)
-                except (OSError, ValueError):
-                    break
+                data = read(read_buf_size)
                 if not data:
                     break
                 buf.extend(data)
@@ -416,6 +423,8 @@ class ContentDefinedChunker:
                 pos += max_s
 
         # Flush any remainder.
+        if mv is not None:
+            mv.release()
         if pos < len(buf):
             yield bytes(buf[pos:])
 
@@ -636,19 +645,36 @@ class AssetIngestor:
             self._error  = exc
             self._running = False
 
-        # Send sentinel values to shut down the worker threads.
+        # Send sentinel values to shut down the worker threads. All puts are
+        # timed: a dead writer/worker must never wedge process_stream forever
+        # on a full queue.
+        def _put_sentinel(q, alive):
+            for _ in range(100):
+                try:
+                    q.put(None, timeout=0.1)
+                    return True
+                except queue.Full:
+                    if alive is not None and not alive.is_alive():
+                        return False
+            return False
+
         if not self._error:
             for _ in workers:
-                self._work_queue.put(None)
+                _put_sentinel(self._work_queue, writer)
             self._work_queue.join()
-            self._write_queue.put(None)
-            writer.join()
+            _put_sentinel(self._write_queue, writer)
+            writer.join(timeout=10.0)
+            if writer.is_alive():
+                raise RuntimeError("Writer thread did not terminate after ingest")
         else:
             self._running = False
             for w in workers:
                 w.join(timeout=5.0)
-            self._write_queue.put(None)
+            _put_sentinel(self._write_queue, writer)
             writer.join(timeout=5.0)
+            if writer.is_alive():
+                log.error("Writer thread still alive after error shutdown; "
+                          "its connection may leak until process exit.")
 
         if self._error:
             raise self._error
@@ -857,12 +883,19 @@ class VaultManager:
             phash = cur.execute(
                 "SELECT value FROM vault_properties WHERE key='hash'"
             ).fetchone()
-        if not salt or not phash:
+        if not salt and not phash:
             return True
+        if not salt or not phash:
+            return False  # fail closed: half-set credentials never pass
+        try:
+            salt_bytes = bytes.fromhex(salt[0])
+            expected = bytes.fromhex(phash[0])
+        except ValueError:
+            return False
         calc = hashlib.pbkdf2_hmac(
-            "sha256", password.encode(), bytes.fromhex(salt[0]), 100_000
+            "sha256", password.encode(), salt_bytes, 100_000
         )
-        return hmac.compare_digest(calc, bytes.fromhex(phash[0]))
+        return hmac.compare_digest(calc, expected)
 
     def has_password(self) -> bool:
         """Return True if the vault has a password set."""
@@ -909,7 +942,7 @@ class VaultManager:
         with self.db_lock:
             # Single-component path — could be a root-level asset or a project.
             if len(parts) == 1:
-                sys_coll_id = self._get_or_create_sys_container(None, lock_held=True)
+                sys_coll_id = self._find_sys_container(None)
                 asset = self.conn.execute(
                     "SELECT a.*, m.value as filename FROM assets a "
                     "JOIN metadata m ON a.id=m.asset_id "
@@ -953,7 +986,7 @@ class VaultManager:
                 else:
                     target_coll_id = (
                         current_id if current_type == "collection"
-                        else self._get_or_create_sys_container(proj["id"], lock_held=True)
+                        else self._find_sys_container(proj["id"])
                     )
                     if is_last:
                         asset = self.conn.execute(
@@ -968,6 +1001,27 @@ class VaultManager:
 
         return (current_type, current_id, obj)
 
+    def _find_sys_container(self, project_id=None) -> Optional[int]:
+        """SELECT-only lookup of a hidden system collection (caller holds db_lock).
+
+        Read paths must use this, never the create variant: resolving a path
+        must not write to (or crash on a read-only) vault.
+        """
+        if project_id is None:
+            row = self.conn.execute(
+                "SELECT c.id FROM collections c JOIN projects p "
+                "ON c.project_id = p.id "
+                "WHERE p.name='_SYSTEM' AND c.name='_ROOT' AND c.parent_id IS NULL "
+                "ORDER BY c.id LIMIT 1"
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT id FROM collections WHERE project_id=? "
+                "AND name='_GENERAL' AND parent_id IS NULL ORDER BY id LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        return row["id"] if row else None
+
     def _get_or_create_sys_container(self, project_id=None, lock_held: bool = False) -> int:
         """
         Return (creating if necessary) the implicit system collection for a
@@ -977,6 +1031,11 @@ class VaultManager:
         path or at the vault root, without requiring an explicit sub-directory.
         """
         def _execute():
+            # SELECT first: collections has no UNIQUE constraint, so the old
+            # INSERT OR IGNORE created a fresh duplicate row on every call.
+            existing = self._find_sys_container(project_id)
+            if existing is not None:
+                return existing
             if project_id is None:
                 self.conn.execute(
                     "INSERT OR IGNORE INTO projects (name) VALUES ('_SYSTEM')"
@@ -986,26 +1045,20 @@ class VaultManager:
                     "SELECT id FROM projects WHERE name='_SYSTEM'"
                 ).fetchone()
                 self.conn.execute(
-                    "INSERT OR IGNORE INTO collections (project_id, parent_id, name) "
+                    "INSERT INTO collections (project_id, parent_id, name) "
                     "VALUES (?, NULL, '_ROOT')",
                     (proj["id"],),
                 )
                 self.conn.commit()
-                return self.conn.execute(
-                    "SELECT id FROM collections WHERE project_id=? AND name='_ROOT'",
-                    (proj["id"],),
-                ).fetchone()["id"]
+                return self._find_sys_container(None)
             else:
                 self.conn.execute(
-                    "INSERT OR IGNORE INTO collections (project_id, parent_id, name) "
+                    "INSERT INTO collections (project_id, parent_id, name) "
                     "VALUES (?, NULL, '_GENERAL')",
                     (project_id,),
                 )
                 self.conn.commit()
-                return self.conn.execute(
-                    "SELECT id FROM collections WHERE project_id=? AND name='_GENERAL'",
-                    (project_id,),
-                ).fetchone()["id"]
+                return self._find_sys_container(project_id)
 
         if lock_held:
             return _execute()
@@ -1045,6 +1098,20 @@ class VaultManager:
 
         try:
             with self.db_lock:
+                if parent_coll_id is None:
+                    dup = self.conn.execute(
+                        "SELECT id FROM collections WHERE project_id=? "
+                        "AND parent_id IS NULL AND name=?",
+                        (project_id, new_name),
+                    ).fetchone()
+                else:
+                    dup = self.conn.execute(
+                        "SELECT id FROM collections WHERE project_id=? "
+                        "AND parent_id=? AND name=?",
+                        (project_id, parent_coll_id, new_name),
+                    ).fetchone()
+                if dup:
+                    return False
                 self.conn.execute(
                     "INSERT INTO collections (project_id, parent_id, name) VALUES (?, ?, ?)",
                     (project_id, parent_coll_id, new_name),
@@ -1062,6 +1129,18 @@ class VaultManager:
         )
         BATCH = 50
 
+        chunk_sizes = manifest.get("chunk_sizes") or []
+        if chunk_sizes and len(chunk_sizes) != len(all_hashes):
+            raise ValueError("Manifest chunk_sizes/chunks length mismatch")
+        root_hash = manifest.get("root_hash")
+        if root_hash:
+            calc_root = hashlib.blake2b(
+                "".join(all_hashes).encode(), digest_size=32
+            ).hexdigest()
+            if calc_root != root_hash:
+                raise ValueError("Manifest root_hash mismatch")
+        total_read = 0
+
         for i in range(0, len(all_hashes), BATCH):
             batch = all_hashes[i:i + BATCH]
             placeholders = ",".join("?" * len(batch))
@@ -1074,7 +1153,7 @@ class VaultManager:
 
             data_map = {r["hash"]: (r["data"], r["compressed"]) for r in rows}
 
-            for h in batch:
+            for offset_in_batch, h in enumerate(batch):
                 if h not in data_map:
                     log.error("Missing chunk %s", h)
                     raise ValueError(f"Missing chunk: {h}")
@@ -1086,7 +1165,17 @@ class VaultManager:
                     log.error("Checksum mismatch for chunk %s", h[:16])
                     raise ValueError("Data corruption detected")
 
+                if chunk_sizes and len(raw_data) != chunk_sizes[i + offset_in_batch]:
+                    raise ValueError("Chunk size mismatch against manifest")
+                total_read += len(raw_data)
+
                 yield raw_data
+
+        expected_total = manifest.get("total_size")
+        if expected_total is not None and total_read != expected_total:
+            raise ValueError(
+                f"Asset size mismatch: manifest {expected_total}, read {total_read}"
+            )
 
 
     # ------------------------------------------------------------------ #
@@ -1101,8 +1190,6 @@ class VaultManager:
         so re-converting a book replaces stale tokens.
         """
         tokens = _tokenize(text)
-        if not tokens:
-            return
 
         conn = self.conn_pool.get()
         try:
@@ -1222,7 +1309,11 @@ class VaultManager:
                 positions = json.loads(row["positions"])
             except (json.JSONDecodeError, TypeError):
                 positions = []
-            by_chapter[key][row["word"]] = positions
+            if not isinstance(positions, list):
+                positions = []
+            positions = [p for p in positions if isinstance(p, int)]
+            if positions:
+                by_chapter[key][row["word"]] = positions
 
         # ---- 2.  AND filter + score ---------------------------------
         scored: List[Tuple[float, str, str, Dict[str, List[int]]]] = []
@@ -1491,6 +1582,22 @@ def _render_block(root: ET.Element) -> str:
     return "\n".join(out)
 
 
+def _safe_href(url: str) -> str:
+    """Drop javascript:/vbscript:/data: link targets from untrusted EPUBs."""
+    if re.match(r"^\s*(javascript|vbscript|data)\s*:", url, re.IGNORECASE):
+        return ""
+    return url
+
+
+def _safe_img_src(url: str) -> str:
+    """Drop scriptable image sources; data:image/* is allowed."""
+    if re.match(r"^\s*(javascript|vbscript)\s*:", url, re.IGNORECASE):
+        return ""
+    if re.match(r"^\s*data\s*:\s*(?!image/)", url, re.IGNORECASE):
+        return ""
+    return url
+
+
 def _render_inline(elem: ET.Element) -> str:
     chunks: List[str] = []
     if elem.text:
@@ -1507,13 +1614,13 @@ def _render_inline(elem: ET.Element) -> str:
             chunks.append("*" + _render_inline(child).strip() + "*")
         elif tag == "a":
             text = _render_inline(child)
-            href = child.get("href", "").strip()
+            href = _safe_href(child.get("href", "").strip())
             if href and text:
                 chunks.append(f"[{text}]({href})")
             elif text:
                 chunks.append(text)
         elif tag == "img":
-            src = child.get("src", "").strip()
+            src = _safe_img_src(child.get("src", "").strip())
             alt = child.get("alt", "").strip()
             if src:
                 chunks.append(f"![{alt}]({src})")
@@ -1581,7 +1688,7 @@ def _emit_em(elem: ET.Element, out: List[str]) -> None:
 
 def _emit_anchor(elem: ET.Element, out: List[str]) -> None:
     text = _inner_text(elem)
-    href = elem.get("href", "").strip()
+    href = _safe_href(elem.get("href", "").strip())
     if href and text:
         out.append(f"[{text}]({href})")
     elif text:
@@ -1589,7 +1696,7 @@ def _emit_anchor(elem: ET.Element, out: List[str]) -> None:
 
 
 def _emit_image(elem: ET.Element, out: List[str]) -> None:
-    src = elem.get("src", "").strip()
+    src = _safe_img_src(elem.get("src", "").strip())
     alt = elem.get("alt", "").strip()
     if src:
         out.append(f"![{alt}]({src})")
@@ -1756,9 +1863,15 @@ def _strip_markdown_snippet(text: str) -> str:
 
 
 def _highlight_snippet(snippet: str, query_tokens: List[str]) -> str:
-    escaped = [re.escape(t) for t in query_tokens]
+    # Escape first: the snippet is inserted via innerHTML by the reader, so
+    # any markup smuggled through EPUB text must be inert. Tokens are
+    # alphanumeric/CJK, so escaping them for the pattern is identity there.
+    safe_snippet = html.escape(snippet)
+    escaped = [re.escape(html.escape(t)) for t in query_tokens if t]
+    if not escaped:
+        return safe_snippet
     pattern = re.compile("(" + "|".join(escaped) + ")", re.IGNORECASE)
-    return pattern.sub(r"<mark>\1</mark>", snippet)
+    return pattern.sub(r"<mark>\1</mark>", safe_snippet)
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -1784,7 +1897,7 @@ class OpfDocument(NamedTuple):
 
 def sanitise_book_id(filename: str) -> str:
     base = os.path.splitext(os.path.basename(filename))[0].lower()
-    base = re.sub(r"[^a-z0-9]+", "_", base).strip("_")
+    base = re.sub(r"[^\w]+", "_", base).strip("_")
     return base or "untitled"
 
 
@@ -1868,9 +1981,14 @@ def parse_opf(zf: zipfile.ZipFile, opf_path: str) -> OpfDocument:
 
 
 def resolve_zip_path(zf: zipfile.ZipFile, base_dir: str, relative: str) -> Optional[str]:
-    candidate = relative.replace("\\", "/").lstrip("/")
+    # EPUB hrefs are URIs: percent-decode them, and normalise ".." segments
+    # so "../ch1.xhtml" from a subdirectory OPF resolves correctly.
+    candidate = urllib.parse.unquote(relative.replace("\\", "/")).lstrip("/")
     if base_dir:
         candidate = f"{base_dir.rstrip('/')}/{candidate}"
+    candidate = posixpath.normpath(candidate)
+    if candidate in (".", ""):
+        return None
     if candidate in zf.namelist():
         return candidate
     target = candidate.lower()
@@ -1972,6 +2090,15 @@ def process_epub(epub_path: str, mgr: VaultManager) -> Optional[Dict[str, object
     book_id = sanitise_book_id(epub_path)
     log.info("Processing '%s' (book_id=%s)", os.path.basename(epub_path), book_id)
 
+    # Distinct files can sanitise to the same book_id; never merge two books.
+    existing_cat = load_book_catalog(mgr, book_id)
+    if existing_cat and existing_cat.get("original_epub") != os.path.abspath(epub_path):
+        suffix = hashlib.blake2b(
+            os.path.abspath(epub_path).encode("utf-8"), digest_size=4
+        ).hexdigest()
+        book_id = f"{book_id}_{suffix}"
+        log.info("  book_id collision avoided -> %s", book_id)
+
     with zipfile.ZipFile(epub_path, "r") as zf:
         opf_path = find_opf_path(zf)
         if not opf_path:
@@ -1981,7 +2108,7 @@ def process_epub(epub_path: str, mgr: VaultManager) -> Optional[Dict[str, object
 
         _ensure_book_skeleton(mgr, book_id)
         chapters = _extract_chapters(mgr, zf, base_dir, book_id, opf)
-        images, cover = _extract_images(mgr, zf, base_dir, book_id, opf)
+        images, cover = _extract_images(mgr, zf, base_dir, book_id, opf, opf_path)
 
     title    = opf.metadata["title"]    or os.path.splitext(os.path.basename(epub_path))[0]
     author   = opf.metadata["author"]   or "Unknown"
@@ -2003,6 +2130,7 @@ def process_epub(epub_path: str, mgr: VaultManager) -> Optional[Dict[str, object
     write_asset_bytes(
         mgr, catalog_path,
         json.dumps(catalog, indent=2, ensure_ascii=False).encode("utf-8"),
+        force=True,
     )
 
     return {
@@ -2058,7 +2186,7 @@ def _extract_chapters(
                            os.path.splitext(os.path.basename(member))[0]) or f"chapter{index}"
         filename   = f"{index:02d}_{base_name}.md"
         asset_path = f"/{BOOKS_PROJECT}/{book_id}/chapters/{filename}"
-        write_asset_bytes(mgr, asset_path, markdown.encode("utf-8"))
+        write_asset_bytes(mgr, asset_path, markdown.encode("utf-8"), force=True)
         try:
             mgr.index_search_content(book_id, filename, markdown)
         except Exception as exc:
@@ -2078,6 +2206,7 @@ def _extract_images(
     base_dir: str,
     book_id: str,
     opf: OpfDocument,
+    opf_path: str = "",
 ) -> Tuple[List[str], Optional[str]]:
     """Extract images in OPF manifest order. Return (image_filenames, cover_filename).
 
@@ -2090,7 +2219,7 @@ def _extract_images(
     seen: set = set()
     # 1. Try EPUB 2/3 cover declarations: <meta name="cover" content="id">
     #    or <item properties="cover-image">.
-    cover_id = _find_opf_cover_id(zf, opf)
+    cover_id = _find_opf_cover_id(zf, opf_path)
     if cover_id and cover_id in opf.manifest:
         cover_href = opf.manifest[cover_id][0]
 
@@ -2107,6 +2236,8 @@ def _extract_images(
 
     # 3. Final fallback: first image in manifest order.
 
+    used_fnames: Dict[str, str] = {}
+    fname_by_member: Dict[str, str] = {}
     for href, mtype in opf.manifest.values():
         if not mtype.lower().startswith("image/"):
             continue
@@ -2120,27 +2251,44 @@ def _extract_images(
             log.warning("  Failed to read image '%s': %s", member, exc)
             continue
         fname = os.path.basename(member)
-        write_asset_bytes(mgr, f"/{BOOKS_PROJECT}/{book_id}/images/{fname}", data)
+        if fname in used_fnames and used_fnames[fname] != member:
+            stem, ext = os.path.splitext(fname)
+            dis = hashlib.blake2b(
+                member.encode("utf-8"), digest_size=4
+            ).hexdigest()
+            fname = f"{stem}_{dis}{ext}"
+        used_fnames[fname] = member
+        fname_by_member[member] = fname
+        write_asset_bytes(
+            mgr, f"/{BOOKS_PROJECT}/{book_id}/images/{fname}", data, force=True
+        )
         images.append(fname)
         if cover_href is None:
             cover_href = href  # fallback: first image wins
 
-    cover_filename = os.path.basename(cover_href) if cover_href else None
+    cover_filename = None
+    if cover_href:
+        cover_member = resolve_zip_path(zf, base_dir, cover_href)
+        cover_filename = fname_by_member.get(cover_member) or os.path.basename(cover_href)
     return images, cover_filename
 
 
-def _find_opf_cover_id(zf: zipfile.ZipFile, opf: OpfDocument) -> Optional[str]:
+def _find_opf_cover_id(zf: zipfile.ZipFile, opf_path: str = "") -> Optional[str]:
     """Find the manifest id of the cover image by re-parsing the OPF for
     ``<meta name="cover" content="<id>">`` (EPUB 2) or the ``cover-image``
     property in EPUB 3 manifests."""
     try:
-        # The opf path isn't stored on the dataclass; find it.
-        for name in zf.namelist():
-            if name.endswith(".opf"):
-                root = ET.fromstring(zf.read(name))
-                break
-        else:
+        # Prefer the container-resolved OPF; a decoy .opf earlier in the
+        # archive must not shadow the real cover declaration.
+        name = opf_path if opf_path in zf.namelist() else None
+        if name is None:
+            for candidate in zf.namelist():
+                if candidate.endswith(".opf"):
+                    name = candidate
+                    break
+        if name is None:
             return None
+        root = ET.fromstring(zf.read(name))
     except Exception:
         return None
     for el in root.iter():
@@ -2238,8 +2386,8 @@ def book_image_path(book_id: str, image_file: str) -> str:
 # SECTION 6 — HTTP server                                                    #
 # ═══════════════════════════════════════════════════════════════════════════ #
 
-AUTH_REALM     = "DenseVault"
-SERVER_NAME    = "VaultReader/1.0"
+AUTH_REALM     = "smoltome"
+SERVER_NAME    = "smoltome/1.0"
 DEFAULT_IMAGE_MIME = "application/octet-stream"
 
 TEXT_MIME = {
@@ -3346,6 +3494,7 @@ INDEX_JS = r"""(function() {
     appendedIdx: -1,
     appendQueue: Promise.resolve(),
     scrollListener: null,
+    navGen: 0,
   };
 
   // ──────────────────────────────────────────────────────────────── //
@@ -3411,7 +3560,8 @@ INDEX_JS = r"""(function() {
       if (h) { out.push('<h' + h[1].length + '>' + inline(h[2]) + '</h' + h[1].length + '>'); i++; continue; }
       if (/^-{3,}\s*$/.test(line)) { out.push('<hr>'); i++; continue; }
       if (/^```/.test(line)) {
-        const lang = line.replace(/^```/, '').trim();
+        const rawLang = line.replace(/^```/, '').trim();
+        const lang = /^[A-Za-z0-9_-]{1,64}$/.test(rawLang) ? rawLang : '';
         const buf = []; i++;
         while (i < lines.length && !/^```/.test(lines[i])) { buf.push(escapeHtml(lines[i])); i++; }
         i++;
@@ -3440,12 +3590,18 @@ INDEX_JS = r"""(function() {
     }
     return out.join('\n');
   }
+  function safeUrl(url, isImg) {
+    const u = String(url).trim();
+    if (/^(javascript|vbscript)\s*:/i.test(u)) return '';
+    if (/^data\s*:/i.test(u) && !(isImg && /^data:image\//i.test(u))) return '';
+    return url;
+  }
   function inline(s) {
     let t = escapeHtml(s);
     t = t.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
-                  (m, alt, url) => '<img src="' + url + '" alt="' + alt + '">');
+                  (m, alt, url) => '<img src="' + safeUrl(url, true) + '" alt="' + alt + '">');
     t = t.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
-                  (m, txt, url) => '<a href="' + url + '" target="_blank" rel="noopener">' + txt + '</a>');
+                  (m, txt, url) => '<a href="' + safeUrl(url, false) + '" target="_blank" rel="noopener">' + txt + '</a>');
     t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/__([^_]+)__/g,     '<strong>$1</strong>');
     t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
@@ -3483,12 +3639,22 @@ INDEX_JS = r"""(function() {
     document.body.classList.remove('sidebar-left', 'sidebar-right');
     document.body.classList.add('sidebar-' + pos);
   }
+  let saveSettingsChain = Promise.resolve();
   async function saveSettings(patch) {
     if (!state.vault) return;
-    const updated = await api('/api/vault/' + encodeURIComponent(state.vault) + '/settings',
-                              { method: 'PUT', body: patch });
-    state.settings = Object.assign({}, DEFAULT_SETTINGS, updated);
-    applySettings(state.settings);
+    const vaultAtCall = state.vault;
+    saveSettingsChain = saveSettingsChain.then(async () => {
+      if (state.vault !== vaultAtCall) return;
+      const updated = await api('/api/vault/' + encodeURIComponent(vaultAtCall) + '/settings',
+                                { method: 'PUT', body: patch });
+      if (state.vault !== vaultAtCall) return;
+      state.settings = Object.assign({}, DEFAULT_SETTINGS, updated);
+      applySettings(state.settings);
+      if (patch && 'infinite_scroll' in patch && state.catalog && state.book) {
+        loadChapter(state.chapterIndex || 0);
+      }
+    }).catch(err => { toast('Settings save failed: ' + err.message); });
+    return saveSettingsChain;
   }
 
   // ──────────────────────────────────────────────────────────────── //
@@ -3587,16 +3753,17 @@ INDEX_JS = r"""(function() {
   //  Generic modal                                                    //
   // ──────────────────────────────────────────────────────────────── //
   function modal(title, body, footer) {
-    const close = el('button', { onclick: () => overlay.remove() }, '\u00d7');
+    const dismiss = () => { overlay.remove(); if (settingsModal === overlay) settingsModal = null; };
+    const close = el('button', { onclick: dismiss }, '\u00d7');
     const header = el('div', { class: 'modal-header' }, el('h2', null, title), close);
     const m = el('div', { class: 'modal' }, header, body,
                  footer ? el('div', { class: 'modal-footer' }, footer) : null);
     const overlay = el('div', {
       class: 'modal-overlay',
-      onclick: (e) => { if (e.target === overlay) overlay.remove(); },
+      onclick: (e) => { if (e.target === overlay) dismiss(); },
     }, m);
     document.body.appendChild(overlay);
-    overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') overlay.remove(); });
+    overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') dismiss(); });
     setTimeout(() => { const f = m.querySelector('input,select,textarea,button'); if (f) f.focus(); }, 0);
     return overlay;
   }
@@ -3627,7 +3794,9 @@ INDEX_JS = r"""(function() {
   };
   async function quickBookmark() {
     if (!state.currentChapter || !state.catalog || !state.catalog.chapters) return;
-    const anchor = document.getElementById('content').scrollTop;
+    const anchor = state.infiniteScroll
+      ? activeChapterInfo().local
+      : document.getElementById('content').scrollTop;
     const idx = (state.infiniteScroll ? activeChapterInfo().idx : state.chapterIndex) || 0;
     const chFile = state.catalog.chapters[idx].file;
     const label  = (state.catalog.chapters[idx].title) || ('Chapter ' + (idx + 1));
@@ -3768,6 +3937,7 @@ INDEX_JS = r"""(function() {
   //  In-chapter search                                               //
   // ──────────────────────────────────────────────────────────────── //
   let searchMatches = [], searchIdx = -1, searchPanel = null;
+  let searchQuery = '', searchScopeIdx = -1;
   function openInChapterSearch() {
     if (searchPanel) { closeInChapterSearch(); return; }
     const input = el('input', { type: 'search', placeholder: 'Find in current chapter…', autocomplete: 'off' });
@@ -3799,23 +3969,34 @@ INDEX_JS = r"""(function() {
       parent.removeChild(m); parent.normalize();
     });
     searchMatches = []; searchIdx = -1;
+    searchQuery = ''; searchScopeIdx = -1;
   }
   function findInChapter(q, dir) {
     const body = document.getElementById('reader-body');
     if (!body) return;
-    clearInChapterMatches();
     if (!q) {
+      clearInChapterMatches();
       if (searchPanel) searchPanel.querySelector('.count').textContent = '';
       return;
     }
     // Scope: under infinite scroll, search only the active chapter block.
     let scope = body;
+    let scopeIdx = -1;
     if (state.infiniteScroll) {
       const info = activeChapterInfo();
+      scopeIdx = info.idx;
       const block = body.querySelector('[data-chapter-idx="' + info.idx + '"]');
       if (!block) { searchPanel.querySelector('.count').textContent = '0/0'; return; }
       scope = block;
     }
+    // Stepping (Next/Prev/Enter) with an unchanged query+scope only moves
+    // the index; rebuilding matches here used to reset to the first match.
+    if (dir !== 0 && q === searchQuery && scopeIdx === searchScopeIdx && searchMatches.length) {
+      searchIdx = (((searchIdx + dir) % searchMatches.length) + searchMatches.length) % searchMatches.length;
+      scrollToCurrentMatch();
+      return;
+    }
+    clearInChapterMatches();
     const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, null);
     const nodes = []; let n;
     while ((n = walker.nextNode())) nodes.push(n);
@@ -3847,7 +4028,8 @@ INDEX_JS = r"""(function() {
       searchPanel.querySelector('.count').textContent = '0/0';
       return;
     }
-    searchIdx = dir > 0 ? 0 : (searchMatches.length - 1);
+    searchIdx = dir < 0 ? (searchMatches.length - 1) : 0;
+    searchQuery = q; searchScopeIdx = scopeIdx;
     scrollToCurrentMatch();
   }
   function scrollToCurrentMatch() {
@@ -3902,8 +4084,10 @@ INDEX_JS = r"""(function() {
 
       // Quick themes 1-8
       if (e.key >= '1' && e.key <= '8' && !e.metaKey && !e.ctrlKey) {
-        saveSettings({ theme: VALID_THEMES[parseInt(e.key, 10) - 1] });
-        if (settingsModal) openSettings();
+        const themeName = VALID_THEMES[parseInt(e.key, 10) - 1];
+        saveSettings({ theme: themeName });
+        document.querySelectorAll('.theme-swatch').forEach(x =>
+          x.classList.toggle('active', x.dataset.theme === themeName));
         return;
       }
       if (e.key === '?') { showShortcuts(); return; }
@@ -4032,15 +4216,22 @@ INDEX_JS = r"""(function() {
       }
     });
     document.getElementById('open-settings').addEventListener('click', openSettings);
+    let searchSeq = 0, searchTimer = null;
     document.getElementById('search').addEventListener('input', (e) => {
       const q = e.target.value.trim();
       if (!state.vault) return;
+      const mySeq = ++searchSeq;
+      clearTimeout(searchTimer);
       if (!q) { renderBookList(state.books); return; }
-      const scope = state.book ? 'all' : 'all';
-      const bidParam = state.book ? '&book_id=' + encodeURIComponent(state.book) : '';
-      api('/api/vault/' + encodeURIComponent(state.vault) + '/search?q=' + encodeURIComponent(q) +
-          '&scope=' + scope + bidParam)
-        .then(data => renderSearchResults(data, q)).catch(err => { ct.innerHTML = '<p class="placeholder">' + err.message + '</p>'; });
+      searchTimer = setTimeout(() => {
+        if (mySeq !== searchSeq) return;
+        const scope = 'all';
+        const bidParam = state.book ? '&book_id=' + encodeURIComponent(state.book) : '';
+        api('/api/vault/' + encodeURIComponent(state.vault) + '/search?q=' + encodeURIComponent(q) +
+            '&scope=' + scope + bidParam)
+          .then(data => { if (mySeq === searchSeq) renderSearchResults(data, q); })
+          .catch(err => { if (mySeq === searchSeq) ct.innerHTML = '<p class="placeholder">' + escapeHtml(err.message) + '</p>'; });
+      }, 200);
     });
   }
 
@@ -4282,6 +4473,7 @@ INDEX_JS = r"""(function() {
 
   async function loadChapter(idx, restoreScroll) {
     if (!state.catalog || !state.catalog.chapters || !state.catalog.chapters[idx]) return;
+    state.navGen++;
     // Reset infinite-scroll state for the new chapter context
     state.appendedIdx = -1;
     state.appendQueue = Promise.resolve();
@@ -4294,6 +4486,7 @@ INDEX_JS = r"""(function() {
     return loadChapterSingle(idx, restoreScroll);
   }
   async function loadChapterSingle(idx, restoreScroll) {
+    const gen = state.navGen;
     state.chapterIndex = idx;
     highlightActiveChapter();
     markReadChapters();
@@ -4304,6 +4497,7 @@ INDEX_JS = r"""(function() {
       const md = await api('/api/vault/' + encodeURIComponent(state.vault) +
                            '/book/' + encodeURIComponent(state.book) +
                            '/chapter/' + encodeURIComponent(ch.file));
+      if (gen !== state.navGen) return;  // superseded by a newer navigation
       let html = mdToHtml(md);
       html = rewriteImgSrcs(html);
       ct.className = 'reader';
@@ -4332,6 +4526,7 @@ INDEX_JS = r"""(function() {
     } catch (err) { ct.innerHTML = '<p class="placeholder">' + err.message + '</p>'; }
   }
   async function loadChapterInfinite(idx, restoreScroll) {
+    const gen = state.navGen;
     state.chapterIndex = idx;
     const ch = state.catalog.chapters[idx];
     state.currentChapter = ch.file;
@@ -4344,13 +4539,15 @@ INDEX_JS = r"""(function() {
     state.appendedIdx = -1;
     try {
       await appendChapter(idx);
+      if (gen !== state.navGen) return;
       // Install initial sentinel at the end if more chapters remain
       if (state.appendedIdx < state.catalog.chapters.length - 1) {
         installSentinel();
       }
       highlightActiveChapter();
       if (typeof restoreScroll === 'number' && restoreScroll > 0) {
-        ct.scrollTop = restoreScroll;
+        const blk = ct.querySelector('[data-chapter-idx="' + idx + '"]');
+        ct.scrollTop = restoreScroll + (blk ? blk.offsetTop : 0);
       } else {
         ct.scrollTop = 0;
       }
@@ -4377,11 +4574,12 @@ INDEX_JS = r"""(function() {
     if (idx <= state.appendedIdx) return false;
     // Serialize: chain onto the queue so concurrent callers can never
     // both pass the appendedIdx check and append the same chapter twice.
-    const next = state.appendQueue.then(() => doAppendChapter(idx));
+    const gen = state.navGen;
+    const next = state.appendQueue.then(() => doAppendChapter(idx, gen));
     state.appendQueue = next.catch(() => {});
     return next;
   }
-  async function doAppendChapter(idx) {
+  async function doAppendChapter(idx, gen) {
     // Re-check inside the queue — a prior caller may have already done it.
     if (idx <= state.appendedIdx) return false;
     if (!state.catalog || !state.catalog.chapters[idx]) return false;
@@ -4390,6 +4588,7 @@ INDEX_JS = r"""(function() {
     const md = await api('/api/vault/' + encodeURIComponent(state.vault) +
                          '/book/' + encodeURIComponent(state.book) +
                          '/chapter/' + encodeURIComponent(ch.file));
+    if (gen !== undefined && gen !== state.navGen) return false;
     let html = mdToHtml(md);
     html = rewriteImgSrcs(html);
     const block = el('section', {
@@ -4434,7 +4633,7 @@ INDEX_JS = r"""(function() {
       if (next < state.catalog.chapters.length) {
         // Chain onto the queue so installSentinel-after-append runs in order.
         state.appendQueue = state.appendQueue
-          .then(() => doAppendChapter(next))
+          .then(() => doAppendChapter(next, state.navGen))
           .then(() => { if (state.appendedIdx < state.catalog.chapters.length - 1) installSentinel(); })
           .catch(() => {});
       }
@@ -4714,7 +4913,7 @@ def _truncate_vault_trailing_zeros(vault_path: str) -> Optional[int]:
 def _build_convert_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="epub2vault",
-        description="Convert a folder of EPUB files into a single DenseVault archive.",
+        description="Convert a folder of EPUB files into a single smoltome vault archive.",
     )
     parser.add_argument("--vault", required=True, help="path to the .vault file")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -4793,7 +4992,7 @@ def _open_vault(name: str, path: str) -> None:
 def _build_read_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vault_reader",
-        description="Zero-dependency web reader for DenseVault libraries.",
+        description="Zero-dependency web reader for smoltome libraries.",
     )
     parser.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")

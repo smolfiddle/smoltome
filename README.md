@@ -1,7 +1,7 @@
 # smoltome
 
 > **Single-file EPUB vault + web reader for light novels.**
-> Turn a folder of EPUBs into a deduplicated, compressed SQLite vault and binge-read in your browser—infinite scroll, highlights, bookmarks, 8 themes. Works with any EPUB.
+> Turn a folder of EPUBs into a deduplicated, compressed SQLite vault and binge-read in your browser—infinite scroll, bookmarks, 8 themes. Works with any EPUB.
 
 ---
 
@@ -37,7 +37,7 @@
 
 Handles cover art, inline illustrations, multi-volume series, and EPUBs that mix prose with images. The extraction pipeline preserves chapter spine order, cover position, and embedded illustrations as they appear in the source file. CJK search tokenization works out of the box.
 
-No external dependencies. Requires Python 3.6+.
+No external dependencies. Requires Python 3.7+.
 
 ---
 
@@ -50,7 +50,7 @@ No external dependencies. Requires Python 3.6+.
 - **Content-Defined Chunking (CDC)** via gear-hash rolling window (64 KB min / 256 KB target / 1 MB max) so small edits to a file don't invalidate downstream deduplication.
 - **Adaptive compression**: samples Shannon entropy to decide whether zlib level-9 will actually save space; high-entropy data (already-compressed images, encrypted blobs) is stored raw.
 - **BLAKE2b deduplication** across all books—identical chunks are stored once. Shared cover art or insert illustrations across volumes stored only once.
-- **WORM semantics**: immutable assets; re-converting the same filename updates the catalog but does not duplicate chunks.
+- **Deduplicated re-convert**: chunks are content-addressed, so re-converting a corrected EPUB replaces its chapter/catalog assets without duplicating unchanged chunks.
 - **Global catalog merging**: incremental updates preserve previously-ingested books.
 - **Full-text search** with CJK tokenization (Hiragana, Katakana, Unified Ideographs as unigrams).
 - **Password protection**: PBKDF2-HMAC-SHA256 with per-vault salt.
@@ -60,7 +60,6 @@ No external dependencies. Requires Python 3.6+.
 - **Zero-dependency HTTP server** (`ThreadingHTTPServer`) with connection pooling and WAL-tuned SQLite.
 - **8 built-in themes**: default-light, default-dark, sepia, paper, solarised-light, solarised-dark, oled-black, high-contrast.
 - **Infinite scroll** for binge-reading a full volume—chapters append as you scroll, no page breaks.
-- **Text highlights** in 4 colors with optional notes.
 - **Per-chapter bookmarks** with one-click save.
 - **Reading position** auto-persisted (chapter index + scroll offset).
 - **Progress bar** tracking chapter completion.
@@ -83,7 +82,7 @@ No external dependencies. Requires Python 3.6+.
 | **Paths**       | WebDAV-style          | `/project/collection/asset` with implicit `_GENERAL` and `_ROOT` containers         |
 | **Server**      | `ThreadingHTTPServer` | Daemon threads, reuse_address, basic auth gate                                      |
 | **Client**      | Vanilla JS SPA        | Embedded in `INDEX_HTML`, `INDEX_CSS`, `INDEX_JS` strings                           |
-| **User Data**   | Sidecar JSON          | `.notes.json` per vault: settings, positions, bookmarks, highlights, search history |
+| **User Data**   | Sidecar JSON          | `.notes.json` per vault: settings, positions, bookmarks, search history |
 
 ---
 
@@ -218,7 +217,6 @@ Reader state lives in a sibling `.notes.json` file (e.g., `library.notes.json`).
 - `settings` — theme, typography, layout
 - `positions` — last-read chapter & scroll per book
 - `bookmarks` — per-chapter labeled anchors
-- `highlights` — per-chapter color-coded ranges with notes
 - `searches` — MRU search history (cap 50)
 
 ---
@@ -249,7 +247,6 @@ Typography controls include font family (system / serif / mono), font size (12�
 
 ### Annotations
 
-- **Highlight**: Select text → a popup appears with 4 color swatches. Click a highlight to edit its note or delete it.
 - **Bookmark**: Press `b` or the toolbar star to save the current scroll position with the chapter title as the label. Right-click (or long-press) a bookmark in the sidebar to delete it.
 
 ### Keyboard & Gestures
@@ -292,8 +289,6 @@ The reader communicates with the backend over a small REST API.
 | `GET` / `PUT`    | `/api/vault/{v}/book/{id}/position`         | Reading position              |
 | `GET` / `POST`   | `/api/vault/{v}/book/{id}/bookmarks`        | List / create bookmarks       |
 | `DELETE`         | `/api/vault/{v}/book/{id}/bookmarks/{bid}`  | Delete bookmark               |
-| `GET` / `POST`   | `/api/vault/{v}/book/{id}/highlights`       | List / create highlights      |
-| `PUT` / `DELETE` | `/api/vault/{v}/book/{id}/highlights/{hid}` | Update / delete highlight     |
 
 Password-protected vaults require `Authorization: Basic` with any username and the vault password.
 
@@ -303,7 +298,7 @@ Password-protected vaults require `Authorization: Basic` with any username and t
 
 - **Password hashing**: PBKDF2-HMAC-SHA256, 100,000 iterations, 16-byte random salt.
 - **Auth**: HTTP Basic Auth over the local reader connection. The password is checked against the vault hash; no username is required.
-- **WORM**: Assets are immutable. The converter will not overwrite primary content; it only adds new chunks and updates catalog pointers.
+- **Integrity**: chunk content is BLAKE2b-verified on read. The vault password gates HTTP access only — it does **not** encrypt vault content; anyone with the `.vault` file can read it.
 
 ---
 
