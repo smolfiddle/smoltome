@@ -11,6 +11,9 @@ __pycache__/
 # Reader sidecar files
 *.notes.json
 
+# TAM web-driver state/evidence (credential material)
+.webtap/
+
 # OS files
 .DS_Store
 Thumbs.db

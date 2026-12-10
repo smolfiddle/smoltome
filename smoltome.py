@@ -4540,10 +4540,9 @@ INDEX_JS = r"""(function() {
     try {
       await appendChapter(idx);
       if (gen !== state.navGen) return;
-      // Install initial sentinel at the end if more chapters remain
-      if (state.appendedIdx < state.catalog.chapters.length - 1) {
-        installSentinel();
-      }
+      // Install initial sentinel, or the end-of-book card if this was the
+      // last chapter (installSentinel handles both cases).
+      installSentinel();
       highlightActiveChapter();
       if (typeof restoreScroll === 'number' && restoreScroll > 0) {
         const blk = ct.querySelector('[data-chapter-idx="' + idx + '"]');
@@ -4634,7 +4633,7 @@ INDEX_JS = r"""(function() {
         // Chain onto the queue so installSentinel-after-append runs in order.
         state.appendQueue = state.appendQueue
           .then(() => doAppendChapter(next, state.navGen))
-          .then(() => { if (state.appendedIdx < state.catalog.chapters.length - 1) installSentinel(); })
+          .then(() => installSentinel())  // appends end card at last chapter
           .catch(() => {});
       }
     }, { root: ct, rootMargin: '300px' });
